@@ -1,0 +1,77 @@
+syntax = "proto3";
+package demo.radio;
+
+option (fval.c_prefix) = "demo_radio_";
+
+enum RadioMode {
+  RADIO_MODE_OFF = 0;
+  RADIO_MODE_SCAN = 1;
+  RADIO_MODE_LINK = 2;
+}
+
+message PeerRow {
+  option (fval.repr) = "row";
+  bytes mac = 1 [(fval.fixed_len) = 6];
+  sint32 rssi = 2 [(fval.type) = "i8"];
+  uint32 channel = 3 [(fval.type) = "u8"];
+}
+
+message RadioConfig {
+  option (fval.c_struct) = true;
+  option (fval.c_name) = "demo_radio_config";
+  option (fval.rust_name) = "RadioConfig";
+  option (fval.c_size_field) = true;
+
+  bytes mac = 1 [(fval.fixed_len) = 6];
+  string ssid = 2 [(fval.max_len) = 32];
+  uint32 channel = 3 [(fval.type) = "u8"];
+  uint32 tx_power_mw = 4 [(fval.type) = "u16"];
+  RadioMode mode = 5 [(fval.c_kind) = "u8"];
+}
+
+message RadioStatus {
+  option (fval.c_struct) = true;
+  option (fval.c_name) = "demo_radio_status";
+  option (fval.rust_name) = "RadioStatus";
+
+  bool active = 1;
+  RadioMode mode = 2 [(fval.c_kind) = "u8"];
+  uint32 channel = 3 [(fval.type) = "u8"];
+  uint32 tx_packets = 4;
+}
+
+message ScanReport {
+  repeated PeerRow peers = 1;
+}
+
+message Empty {}
+
+service Radio {
+  option (fval.component) = "radio";
+  option (fval.component_id) = 10;
+
+  rpc Start (RadioConfig) returns (Empty) {
+    option (fval.method) = "start";
+    option (fval.method_id) = 1;
+  }
+
+  rpc Stop (Empty) returns (Empty) {
+    option (fval.method) = "stop";
+    option (fval.method_id) = 2;
+  }
+
+  rpc Configure (RadioConfig) returns (RadioStatus) {
+    option (fval.method) = "configure";
+    option (fval.method_id) = 3;
+  }
+
+  rpc Status (Empty) returns (RadioStatus) {
+    option (fval.method) = "status";
+    option (fval.method_id) = 4;
+  }
+
+  rpc Peers (Empty) returns (ScanReport) {
+    option (fval.method) = "peers";
+    option (fval.method_id) = 5;
+  }
+}

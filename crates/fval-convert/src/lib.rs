@@ -1,0 +1,138 @@
+//! Schema-driven and untyped 2-way format bridges centered on Part 2 (`fval::flat`).
+//!
+//! Foreign formats (JSON, Protobuf binary wire, RFC 8949 CBOR, Serde) convert into a
+//! common Part 2 aligned flat buffer (`fval::flat::Flat`), which can be inspected,
+//! evaluated by CEL, or forwarded locally in place—and serialized to Part 1 (`fval::wire`)
+//! only when crossing a framed wire transport (QUIC / encrypted streams).
+
+pub mod cbor;
+pub mod json;
+pub mod proto;
+pub mod serde_bridge;
+
+use std::fmt;
+
+pub use fval;
+
+/// Conversion error across JSON, Protobuf, CBOR, Serde, and `fval`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConvertError {
+    Fval(fval::Error),
+    Schema(String),
+    Json(String),
+    Proto(String),
+    Cbor(String),
+    Serde(String),
+    Utf8,
+    Base64,
+}
+
+pub type Result<T> = std::result::Result<T, ConvertError>;
+
+impl From<fval::Error> for ConvertError {
+    fn from(e: fval::Error) -> Self {
+        Self::Fval(e)
+    }
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fval(e) => write!(f, "fval: {e}"),
+            Self::Schema(s) => write!(f, "schema: {s}"),
+            Self::Json(s) => write!(f, "json: {s}"),
+            Self::Proto(s) => write!(f, "proto: {s}"),
+            Self::Cbor(s) => write!(f, "cbor: {s}"),
+            Self::Serde(s) => write!(f, "serde: {s}"),
+            Self::Utf8 => f.write_str("invalid UTF-8"),
+            Self::Base64 => f.write_str("invalid base64"),
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}
+
+/// Standard RFC 4648 base64 encode (zero external dependencies).
+pub fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard RFC 4648 base64 decode (accepts standard or URL-safe alphabet, padded or unpadded).
+pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    let mut seen_pad = false;
+    for &c in bytes {
+        if c == b'=' {
+            seen_pad = true;
+            continue;
+        }
+        if seen_pad {
+            return Err(ConvertError::Base64);
+        }
+        let v: u32 = match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(ConvertError::Base64),
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    if bits >= 6 || (bits > 0 && (buf & ((1 << bits) - 1)) != 0) {
+        return Err(ConvertError::Base64);
+    }
+    Ok(out)
+}
+
+/// Look up a [`fval::schema::TypeDef`] by index in `schema`.
+pub(crate) fn get_type(schema: &fval::schema::Schema, idx: u32) -> Result<&fval::schema::TypeDef> {
+    schema
+        .types
+        .get(idx as usize)
+        .ok_or_else(|| ConvertError::Schema(format!("type index {idx} out of range")))
+}
+
+/// Byte stride for `PACKED` (`VEC`) scalar field types.
+pub(crate) fn packed_stride(ftype: fval::schema::FieldType, flags: fval::schema::FieldFlags) -> Result<u32> {
+    use fval::schema::{FieldFlags, FieldType};
+    match ftype {
+        FieldType::Bool => Ok(1),
+        FieldType::Int | FieldType::Sint | FieldType::Uint => {
+            Ok(if flags.has(FieldFlags::BIT64) { 8 } else { 4 })
+        }
+        FieldType::Fixed32 | FieldType::Sfixed32 | FieldType::F32 | FieldType::Enum => Ok(4),
+        FieldType::Fixed64 | FieldType::Sfixed64 | FieldType::F64 => Ok(8),
+        _ => Err(ConvertError::Schema(format!(
+            "field type {ftype:?} cannot be PACKED"
+        ))),
+    }
+}

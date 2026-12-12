@@ -1,0 +1,31 @@
+[package]
+name = "micro-cel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A minimal CEL evaluator"
+publish = false
+
+[features]
+translate = []
+program = ["fval/alloc"]
+service = ["program"]
+program-host = ["program", "translate", "dep:serde", "dep:toml"]
+
+[[bin]]
+name = "celc"
+required-features = ["translate"]
+
+[[example]]
+name = "measure"
+required-features = ["program-host"]
+
+[dependencies]
+fval = { path = "../fval", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+toml = { version = "0.8", optional = true }
+
+[dev-dependencies]
+fval = { path = "../fval", features = ["alloc"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+toml = "0.8"

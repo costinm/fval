@@ -1,0 +1,99 @@
+// Canonical typed custom options for authoring API and data schemas in proto3.
+syntax = "proto3";
+
+package fval;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FileOptions {
+  // Original schema package path when not a valid proto package identifier.
+  string package = 51001;
+  // Schema version string.
+  string version = 51002;
+  // Default C type name prefix for generated POD structs (e.g. "app_").
+  string c_prefix = 51003;
+  // Additional JSON metadata object on the file schema.
+  string file_options = 51004;
+}
+
+extend google.protobuf.MessageOptions {
+  // Container wire representation: "tagged" (default), "row", or "tuple".
+  string repr = 51010;
+  // Generate a matching POD #[repr(C)] Rust and C99 struct with fval tagged serializer.
+  bool c_struct = 51011;
+  // Explicit C struct name override (default: file c_prefix + snake_case(name)).
+  string c_name = 51012;
+  // Explicit Rust struct name override (default: message name).
+  string rust_name = 51013;
+  // Include a leading `uint32 size` / `uint32_t size` version header field at offset 0.
+  bool c_size_field = 51014;
+  // Maximum encoded wire payload bound documented on a request/response shape.
+  string max_encoded_size = 51015;
+  // Additional JSON metadata object on the message.
+  string message_options = 51016;
+}
+
+extend google.protobuf.FieldOptions {
+  // Non-proto3 scalar/wire type override ("u8", "u16", "i8", "i16", "any", "array", ...).
+  string type = 51020;
+  // Mark field required in schema/form/stub validation.
+  bool required = 51021;
+  // Documented human/wire size or count bound (e.g. "32 B").
+  string max = 51022;
+  // JSON-encoded default value.
+  string default = 51023;
+  // Fixed inline byte/array length in generated POD C/Rust structs (`[u8; N]`).
+  uint32 fixed_len = 51024;
+  // Maximum inline byte/array buffer length paired with `<field>_len` in POD C/Rust structs.
+  uint32 max_len = 51025;
+  // Explicit C length field name when different from `<field>_len`.
+  string c_len_field = 51026;
+  // Explicit C scalar/storage kind hint when different from proto type (e.g. "u8", "u16").
+  string c_kind = 51027;
+  // Encode repeated field as an FVal SET (0xF2) container instead of LIST (0xF1).
+  bool set = 51028;
+  // Additional JSON metadata object on the field.
+  string field_options = 51029;
+}
+
+extend google.protobuf.EnumOptions {
+  // Additional JSON metadata object on the enum.
+  string enum_options = 51030;
+}
+
+extend google.protobuf.EnumValueOptions {
+  // Additional JSON metadata object on the enum value.
+  string enum_value_options = 51035;
+}
+
+extend google.protobuf.ServiceOptions {
+  // Wire component name when different from PascalCase service name.
+  string component = 51040;
+  // Numeric component ID on the wire.
+  uint32 component_id = 51041;
+  // Additional JSON metadata object on the service.
+  string service_options = 51042;
+}
+
+extend google.protobuf.MethodOptions {
+  // Wire method name when different from PascalCase RPC name.
+  string method = 51050;
+  // Numeric method ID on the wire.
+  uint32 method_id = 51051;
+  // Visibility ("public" or "private").
+  string visibility = 51052;
+  // Access policy rule.
+  string access = 51053;
+  // Catalog exposure tier ("core", "debug", "internal").
+  string tier = 51054;
+  // UI visibility hint.
+  string ui = 51055;
+  // Execution mode hint.
+  string execution = 51056;
+  // Recommended RPC timeout (e.g. "5s").
+  string timeout = 51057;
+  // Declared method error as "name: description" (or "name"). Repeatable.
+  repeated string error = 51058;
+  // Additional JSON metadata object on the method.
+  string method_options = 51059;
+}

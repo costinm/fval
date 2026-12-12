@@ -1,0 +1,7 @@
+/target
+result
+result-*
+*.o
+*.a
+.DS_Store
+/.cargo/config.toml

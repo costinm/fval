@@ -1,0 +1,59 @@
+syntax = "proto3";
+package demo.sensor;
+
+option (fval.c_prefix) = "demo_sensor_";
+
+message Calibration {
+  option (fval.c_struct) = true;
+  sint32 offset_mv = 1;
+  int32 gain_ppm = 2;
+  bool enabled = 3;
+}
+
+message SensorConfig {
+  option (fval.c_struct) = true;
+  string label = 1 [(fval.max_len) = 24];
+  bytes tag = 2 [(fval.max_len) = 16];
+  Calibration calibration = 3;
+  uint32 sample_hz = 4 [(fval.type) = "u16"];
+}
+
+message SensorReading {
+  option (fval.c_struct) = true;
+  int32 temp_c_tenths = 1;
+  sint32 delta = 2;
+  bool saturated = 3;
+  bytes raw_frame = 4 [(fval.fixed_len) = 8];
+}
+
+message ReadingBatch {
+  repeated SensorReading samples = 1;
+  bool truncated = 2;
+}
+
+message Empty {}
+
+service Sensor {
+  option (fval.component) = "sensor";
+  option (fval.component_id) = 11;
+
+  rpc Configure (SensorConfig) returns (Empty) {
+    option (fval.method) = "configure";
+    option (fval.method_id) = 1;
+  }
+
+  rpc Read (Empty) returns (SensorReading) {
+    option (fval.method) = "read";
+    option (fval.method_id) = 2;
+  }
+
+  rpc Reset (Empty) returns (Empty) {
+    option (fval.method) = "reset";
+    option (fval.method_id) = 3;
+  }
+
+  rpc ReadBatch (Empty) returns (ReadingBatch) {
+    option (fval.method) = "read_batch";
+    option (fval.method_id) = 4;
+  }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "fval-gen"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "fval-gen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+fval = { path = "../fval", features = ["std"] }
+fval-schema = { path = "../fval-schema" }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
