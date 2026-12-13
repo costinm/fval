@@ -1,20 +1,27 @@
-//! Borrowed, single-pass envelope codec shared across streams and packet transports.
+//! Borrowed, single-pass `fval` envelope codec shared across streams and packet transports.
 //!
 //! Each direction of a handler stream starts with one self-delimiting Part 1 (`fval::wire`)
-//! container (`TAGGED` `0xF4` for numeric keys in ascending order, or `MAP` `0xF3` for
-//! string/numeric keys), followed by optional raw body bytes and `FIN`.
+//! container (`TAGGED` `0xF4` for ascending numeric keys, or `MAP` `0xF3` for string/numeric
+//! keys), followed directly by optional raw stream body bytes and `FIN`.
 //!
 //! Map keys and identifier values support both string names (`"component"`, `"method"`,
 //! `"id"`, `"fields"`, `"result"`, `"error"`, `"timeout"`, `"to"`, `"data"`, `"extensions"`)
-//! and compact integer tags (`1..=11`).
+//! and compact integer tags (`1..=11`). Decoding borrows directly into the caller's slice
+//! with zero copies or allocations.
 
-use crate::wire::{Decoder as WireDecoder, Encoder as WireEncoder, SliceSink, Token, op};
-use crate::{Error, MAX_TAG};
+use fval::wire::{Decoder as WireDecoder, Encoder as WireEncoder, SliceSink, Token, op};
+use fval::{Error, MAX_TAG};
+
+use crate::pool::{PacketSink, PoolError, PoolPacket};
 
 /// Largest envelope header accepted on a stream before a handler is selected.
 pub const MAX_ENVELOPE_BYTES: usize = 4096;
 
-/// A component, path, method, or destination identifier.
+/// Stack scratch cap for [`prepend_numeric_header`] so small numeric headers can be encoded
+/// forward and prepended into packet headroom without allocating.
+const MAX_PREPEND_HEADER_BYTES: usize = 256;
+
+/// Borrowed component, path, method, or destination identifier.
 ///
 /// Supports string names (`Text`), compact integer IDs (`Tag`), and raw binary
 /// node/MAC identifiers (`Bytes`) without copying or allocating.
@@ -29,7 +36,7 @@ pub enum Name<'a> {
 }
 
 impl<'a> Name<'a> {
-    /// Return the identifier as a UTF-8 `&str` if it is a valid UTF-8 `Text` variant.
+    /// Return the identifier as UTF-8 `&str` if this is `Name::Text`.
     pub fn as_str(&self) -> Option<&'a str> {
         match self {
             Self::Text(bytes) => core::str::from_utf8(bytes).ok(),
@@ -76,22 +83,26 @@ pub struct Record<'a> {
 /// Type alias emphasizing the role of [`Record`] as a stream/message envelope.
 pub type Envelope<'a> = Record<'a>;
 
-/// Result of attempting to decode a self-delimiting envelope prefix at the start of a stream buffer.
+/// Result of parsing a self-delimiting envelope prefix at the start of a stream buffer.
+///
+/// Distinguishes incomplete stream prefixes from malformed headers in a single pass so
+/// callers never buffer entire bodies or re-scan partial frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrefixDecode<'a> {
-    /// Complete root envelope decoded in a single pass.
-    /// `body_offset` is the exact byte index where the envelope ends and the raw stream body begins.
+    /// Complete root envelope decoded; `body_offset` marks the first raw body byte.
     Complete {
+        /// Borrowed envelope view.
         record: Record<'a>,
+        /// Byte offset immediately after the envelope header.
         body_offset: usize,
     },
-    /// Buffer contains a valid prefix so far, but more bytes are needed from the stream.
+    /// Buffer holds a valid prefix so far; read more bytes from the stream.
     Incomplete,
     /// Input is not a valid envelope or exceeds [`MAX_ENVELOPE_BYTES`].
     Invalid,
 }
 
-fn read_name<'a>(dec: &mut WireDecoder<'a>) -> crate::Result<Name<'a>> {
+fn read_name<'a>(dec: &mut WireDecoder<'a>) -> fval::Result<Name<'a>> {
     match dec.next()? {
         Token::Uint(tag) => Ok(Name::Tag(tag)),
         Token::Bytes(slice) => {
@@ -108,13 +119,12 @@ fn read_name<'a>(dec: &mut WireDecoder<'a>) -> crate::Result<Name<'a>> {
     }
 }
 
-fn read_key(dec: &mut WireDecoder<'_>, is_tagged: bool, prev_tag: &mut u64) -> crate::Result<u64> {
+fn read_key(dec: &mut WireDecoder<'_>, is_tagged: bool) -> fval::Result<u64> {
     if is_tagged {
         let k = dec.u64()?;
-        if k == 0 || k > MAX_TAG as u64 || k <= *prev_tag {
+        if k == 0 || k > MAX_TAG as u64 {
             return Err(Error::TagOrder);
         }
-        *prev_tag = k;
         return Ok(k);
     }
     match dec.next()? {
@@ -143,7 +153,7 @@ fn read_key(dec: &mut WireDecoder<'_>, is_tagged: bool, prev_tag: &mut u64) -> c
     }
 }
 
-fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> crate::Result<Record<'a>> {
+fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> fval::Result<Record<'a>> {
     let mut dec = WireDecoder::new(data);
     dec.set_position(*pos);
     let is_tagged = match dec.next()? {
@@ -151,7 +161,6 @@ fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> crate::Result<Record
         Token::BeginMap => false,
         _ => return Err(Error::TypeMismatch),
     };
-    let mut prev_tag = 0u64;
     let mut record = Record::default();
     loop {
         match dec.peek_byte() {
@@ -163,7 +172,7 @@ fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> crate::Result<Record
             Some(op::EOM) => return Err(Error::Invalid),
             Some(_) => {}
         }
-        let key = read_key(&mut dec, is_tagged, &mut prev_tag)?;
+        let key = read_key(&mut dec, is_tagged)?;
         match key {
             1 => record.component = Some(read_name(&mut dec)?),
             2 => record.method = Some(read_name(&mut dec)?),
@@ -214,8 +223,8 @@ fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> crate::Result<Record
 
 /// Borrowed form of a numeric-only device request or response envelope.
 ///
-/// Designed for embedded/XIP modules (`< 64 KiB` flash, low RAM) where envelope keys
-/// and component/method identifiers are always unsigned integers (`1..=11`).
+/// Separate from [`Record`] so embedded/XIP modules (`< 64 KiB` flash) can omit string-key
+/// lookup tables and UTF-8 validation branches completely.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DeviceRecord<'a> {
     /// Numeric component ID (`key 1`).
@@ -260,16 +269,17 @@ impl<'a> From<DeviceRecord<'a>> for Record<'a> {
     }
 }
 
-/// Result of attempting to decode a numeric-only device envelope prefix at the start of a stream buffer.
+/// Result of attempting to decode a numeric-only envelope prefix at the start of a stream buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DevicePrefixDecode<'a> {
-    /// Complete root numeric envelope decoded in a single pass.
-    /// `body_offset` is the exact byte index where the envelope ends and the raw stream body begins.
+    /// Complete root numeric envelope decoded; `body_offset` marks the first raw body byte.
     Complete {
+        /// Borrowed numeric envelope view.
         record: DeviceRecord<'a>,
+        /// Byte offset immediately after the envelope header.
         body_offset: usize,
     },
-    /// Buffer contains a valid prefix so far, but more bytes are needed from the stream.
+    /// Buffer contains a valid prefix so far; read more bytes from the stream.
     Incomplete,
     /// Input is not a valid numeric envelope or exceeds [`MAX_ENVELOPE_BYTES`].
     Invalid,
@@ -278,7 +288,7 @@ pub enum DevicePrefixDecode<'a> {
 fn parse_device_record_map<'a>(
     data: &'a [u8],
     pos: &mut usize,
-) -> crate::Result<DeviceRecord<'a>> {
+) -> fval::Result<DeviceRecord<'a>> {
     let mut dec = WireDecoder::new(data);
     dec.set_position(*pos);
     let is_tagged = match dec.next()? {
@@ -286,7 +296,6 @@ fn parse_device_record_map<'a>(
         Token::BeginMap => false,
         _ => return Err(Error::TypeMismatch),
     };
-    let mut prev_tag = 0u64;
     let mut record = DeviceRecord::default();
     loop {
         match dec.peek_byte() {
@@ -299,11 +308,8 @@ fn parse_device_record_map<'a>(
             Some(_) => {}
         }
         let key = dec.u64()?;
-        if is_tagged {
-            if key == 0 || key > MAX_TAG as u64 || key <= prev_tag {
-                return Err(Error::TagOrder);
-            }
-            prev_tag = key;
+        if is_tagged && (key == 0 || key > MAX_TAG as u64) {
+            return Err(Error::TagOrder);
         }
         match key {
             1 => record.component = Some(dec.u64()?),
@@ -353,43 +359,50 @@ fn parse_device_record_map<'a>(
     Ok(record)
 }
 
-/// Decoded numeric-only device request envelope (`{1: component, 2: method, 3: id, 5: fields}`).
+/// Narrowed numeric-only device request envelope (`{1: component, 2: method, 3: id, 5: fields}`)
+/// rejecting response/error keys (`6`, `7`) at parse time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceEnvelope<'a> {
+    /// Positive component ID (`1..=i32::MAX`).
     pub component: i32,
+    /// Positive method ID (`1..=i32::MAX`).
     pub method: i32,
+    /// Optional non-negative correlation token (`0..=i64::MAX`).
     pub id: Option<u64>,
     /// Borrowed container under field 5, or empty `TAGGED` (`&[0xF4, 0xFF]`) when absent.
     pub fields: &'a [u8],
 }
 
-/// Result of attempting to decode a Part 1 numeric request envelope prefix at the start of a stream buffer.
+/// Result of parsing a numeric request envelope prefix within an explicit `max_bytes` bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevicePrefix<'a> {
-    /// Complete root envelope decoded in one pass; `body_offset` is the first byte of the raw stream body.
+    /// Complete root request envelope decoded; `body_offset` marks the first raw body byte.
     Complete {
+        /// Narrowed request envelope view.
         envelope: DeviceEnvelope<'a>,
+        /// Byte offset immediately after the envelope header.
         body_offset: usize,
     },
-    /// Valid prefix so far, but more bytes are needed from the stream.
+    /// Valid prefix so far; read more bytes from the stream.
     Incomplete,
-    /// Malformed Part 1 wire data, non-container root, non-numeric key/component/method, or exceeds `max_bytes`.
+    /// Malformed Part 1 wire data, non-numeric key/component/method, response key, or over `max_bytes`.
     Invalid,
 }
 
 static EMPTY_TAGGED: [u8; 2] = [op::TAGGED, op::BREAK];
 
 /// Decode a Part 1 numeric request envelope prefix (`{1: component, 2: method, 3: id, 5: fields}`)
-/// at the start of `data` in a single pass, up to `max_bytes` (e.g. `512`).
+/// at the start of `data` in a single pass, enforcing caller-selected header limit `max_bytes`.
+///
+/// Synchronous because envelope parsing is pure non-blocking inspection of already-buffered bytes.
 pub fn decode_device_request_prefix(data: &[u8], max_bytes: usize) -> DevicePrefix<'_> {
     let mut dec = WireDecoder::new(data);
-    let res = (|| -> crate::Result<DeviceEnvelope<'_>> {
+    let res = (|| -> fval::Result<DeviceEnvelope<'_>> {
         let is_tagged = match dec.next()? {
             Token::BeginTagged => true,
             Token::BeginMap => false,
             _ => return Err(Error::TypeMismatch),
         };
-        let mut prev_tag = 0u64;
         let mut component: Option<i32> = None;
         let mut method: Option<i32> = None;
         let mut id: Option<u64> = None;
@@ -405,11 +418,8 @@ pub fn decode_device_request_prefix(data: &[u8], max_bytes: usize) -> DevicePref
                 Some(_) => {}
             }
             let key = dec.u64()?;
-            if is_tagged {
-                if key == 0 || key > MAX_TAG as u64 || key <= prev_tag {
-                    return Err(Error::TagOrder);
-                }
-                prev_tag = key;
+            if is_tagged && (key == 0 || key > MAX_TAG as u64) {
+                return Err(Error::TagOrder);
             }
             match key {
                 1 => {
@@ -476,8 +486,7 @@ pub fn decode_device_request_prefix(data: &[u8], max_bytes: usize) -> DevicePref
     }
 }
 
-/// Device variant of [`decode_envelope_prefix`]: decodes a numeric-only envelope
-/// in a single pass with zero string-key or text-name branches.
+/// Numeric-only equivalent of [`decode_envelope_prefix`] with zero string-key branches.
 pub fn decode_device_envelope_prefix(buf: &[u8]) -> DevicePrefixDecode<'_> {
     let mut pos = 0;
     match parse_device_record_map(buf, &mut pos) {
@@ -491,8 +500,8 @@ pub fn decode_device_envelope_prefix(buf: &[u8]) -> DevicePrefixDecode<'_> {
     }
 }
 
-/// Device variant of [`decode_prefix`]: decodes a numeric request envelope (`method.is_some()`)
-/// at the start of `packet` and returns `(record, body_offset)`.
+/// Decode a numeric request envelope (`method.is_some()`) at the start of `packet`,
+/// returning `(record, body_offset)`.
 pub fn decode_device_prefix(packet: &[u8]) -> Option<(DeviceRecord<'_>, usize)> {
     match decode_device_envelope_prefix(packet) {
         DevicePrefixDecode::Complete {
@@ -503,15 +512,14 @@ pub fn decode_device_prefix(packet: &[u8]) -> Option<(DeviceRecord<'_>, usize)> 
     }
 }
 
-/// Device variant of [`decode`]: decodes a standalone numeric request packet (`body_offset == packet.len()`).
+/// Decode a standalone numeric request packet with no trailing stream body (`body_offset == packet.len()`).
 pub fn decode_device(packet: &[u8]) -> Option<DeviceRecord<'_>> {
     let (record, consumed) = decode_device_prefix(packet)?;
     (consumed == packet.len()).then_some(record)
 }
 
 /// Decode one self-delimiting envelope at the start of `buf` in a single pass,
-/// distinguishing incomplete stream prefixes (`PrefixDecode::Incomplete`) from
-/// malformed headers (`PrefixDecode::Invalid`).
+/// distinguishing incomplete stream prefixes from malformed headers.
 pub fn decode_envelope_prefix(buf: &[u8]) -> PrefixDecode<'_> {
     let mut pos = 0;
     match parse_record_map(buf, &mut pos) {
@@ -525,8 +533,8 @@ pub fn decode_envelope_prefix(buf: &[u8]) -> PrefixDecode<'_> {
     }
 }
 
-/// Decode one complete request envelope at the start of a stream buffer, returning
-/// `(record, body_offset)` when a complete request map (with `method` present) is decoded.
+/// Decode one complete request envelope (`method.is_some()`) at the start of `packet`,
+/// returning `(record, body_offset)`.
 pub fn decode_prefix(packet: &[u8]) -> Option<(Record<'_>, usize)> {
     match decode_envelope_prefix(packet) {
         PrefixDecode::Complete {
@@ -537,7 +545,7 @@ pub fn decode_prefix(packet: &[u8]) -> Option<(Record<'_>, usize)> {
     }
 }
 
-/// Decode a standalone request packet that has no trailing stream body (`body_offset == packet.len()`).
+/// Decode a standalone request packet with no trailing stream body (`body_offset == packet.len()`).
 pub fn decode(packet: &[u8]) -> Option<Record<'_>> {
     let (record, consumed) = decode_prefix(packet)?;
     (consumed == packet.len()).then_some(record)
@@ -554,19 +562,53 @@ pub fn decode_any(packet: &[u8]) -> Option<Record<'_>> {
     }
 }
 
-/// Read only the optional destination (`key 9` or `"to"`) from a top-level envelope.
+/// Inspect only the optional forwarding destination (`key 9` or `"to"`) of a standalone envelope.
 pub fn destination(packet: &[u8]) -> Result<Option<Name<'_>>, ()> {
     let mut pos = 0;
     let rec = parse_record_map(packet, &mut pos).map_err(|_| ())?;
     (pos == packet.len()).then_some(rec.to).ok_or(())
 }
 
-/// Encode a correlated successful response in the common Part 1 `TAGGED` envelope.
+/// Encode a correlated numeric response (`{1: component, 2: method, 3: id, 6: result}`)
+/// into caller slice `out`, where `result` is already one valid Part 1 wire item.
 pub fn encode_numeric_response(
     component: u64,
     method: u64,
     id: u64,
     result: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut e = WireEncoder::new(SliceSink::new(out));
+    write_numeric_response_body(&mut e, component, method, id, result).ok()?;
+    Some(e.len())
+}
+
+fn write_numeric_response_body<S: fval::wire::Sink>(
+    e: &mut WireEncoder<S>,
+    component: u64,
+    method: u64,
+    id: u64,
+    result: &[u8],
+) -> fval::Result<()> {
+    e.begin_tagged()?;
+    e.u64(1)?;
+    e.u64(component)?;
+    e.u64(2)?;
+    e.u64(method)?;
+    e.u64(3)?;
+    e.u64(id)?;
+    e.u64(6)?;
+    e.encoded_value(result)?;
+    e.end()
+}
+
+/// Encode a raw byte/text payload as a correlated Part 1 `BYTES` result directly into `out`
+/// with zero heap allocation.
+pub fn encode_numeric_bytes_response(
+    component: u64,
+    method: u64,
+    id: u64,
+    payload: &[u8],
     out: &mut [u8],
 ) -> Option<usize> {
     let mut e = WireEncoder::new(SliceSink::new(out));
@@ -578,29 +620,12 @@ pub fn encode_numeric_response(
     e.u64(3).ok()?;
     e.u64(id).ok()?;
     e.u64(6).ok()?;
-    e.encoded_value(result).ok()?;
+    e.bytes(payload).ok()?;
     e.end().ok()?;
     Some(e.len())
 }
 
-/// Encode a size-limited byte/text diagnostic as a correlated result.
-#[cfg(feature = "alloc")]
-pub fn encode_numeric_data_response(
-    component: u64,
-    method: u64,
-    id: u64,
-    result: &[u8],
-    _text: bool,
-    out: &mut [u8],
-) -> Option<usize> {
-    let mut value = alloc::vec![0; result.len().checked_add(9)?];
-    let mut e = WireEncoder::new(SliceSink::new(&mut value));
-    e.bytes(result).ok()?;
-    let value_len = e.len();
-    encode_numeric_response(component, method, id, &value[..value_len], out)
-}
-
-/// Encode a numeric request with no parameters or fields.
+/// Encode a numeric request envelope with no parameters or fields into `out`.
 pub fn encode_numeric_empty_request(
     component: u64,
     method: u64,
@@ -619,7 +644,7 @@ pub fn encode_numeric_empty_request(
     Some(e.len())
 }
 
-/// Encode a correlated handler failure.
+/// Encode a correlated failure response (`{1: component, 2: method, 3: id, 7: error_text}`) into `out`.
 pub fn encode_numeric_error(
     component: u64,
     method: u64,
@@ -641,11 +666,62 @@ pub fn encode_numeric_error(
     Some(e.len())
 }
 
-/// Encode an error response header with optional correlation `id`.
+/// Encode a correlated numeric response directly into `pkt`'s tailroom without heap allocation.
+pub fn encode_numeric_response_into<P: PoolPacket>(
+    pkt: &mut P,
+    component: u64,
+    method: u64,
+    id: u64,
+    result: &[u8],
+) -> Result<usize, PoolError> {
+    let sink = PacketSink::new(pkt)?;
+    let mut e = WireEncoder::new(sink);
+    write_numeric_response_body(&mut e, component, method, id, result)
+        .map_err(|_| PoolError::InvalidRange)?;
+    e.into_inner().finish()
+}
+
+/// Prepend a numeric request header `{1: component, 2: method, 3: id[, 5: fields]}` into
+/// `pkt`'s headroom immediately before an existing body payload.
+///
+/// Uses a bounded stack scratch buffer (`256` bytes) because `fval::wire` encodes forward
+/// while packet headroom prepends backward, keeping the larger packet body zero-copy in place.
+pub fn prepend_numeric_header<P: PoolPacket>(
+    pkt: &mut P,
+    component: u64,
+    method: u64,
+    id: u64,
+    fields: Option<&[u8]>,
+) -> Result<usize, PoolError> {
+    let mut scratch = [0u8; MAX_PREPEND_HEADER_BYTES];
+    let hdr_len = {
+        let mut e = WireEncoder::new(SliceSink::new(&mut scratch));
+        e.begin_tagged().map_err(|_| PoolError::InvalidRange)?;
+        e.u64(1).map_err(|_| PoolError::InvalidRange)?;
+        e.u64(component).map_err(|_| PoolError::InvalidRange)?;
+        e.u64(2).map_err(|_| PoolError::InvalidRange)?;
+        e.u64(method).map_err(|_| PoolError::InvalidRange)?;
+        e.u64(3).map_err(|_| PoolError::InvalidRange)?;
+        e.u64(id).map_err(|_| PoolError::InvalidRange)?;
+        if let Some(f) = fields {
+            e.u64(5).map_err(|_| PoolError::InvalidRange)?;
+            e.encoded_value(f).map_err(|_| PoolError::InvalidRange)?;
+        }
+        e.end().map_err(|_| PoolError::InvalidRange)?;
+        e.len()
+    };
+    pkt.prepend(&scratch[..hdr_len])?;
+    Ok(hdr_len)
+}
+
+/// Encode a stream error response header with optional correlation `id`.
+///
+/// Allocates a `Vec<u8>` for Tier-2 `AsyncWrite` stream responders that emit arbitrary-length
+/// diagnostic strings; `#![no_std]` packet paths should use [`encode_numeric_error`] instead.
 #[cfg(feature = "alloc")]
 pub fn encode_error_header(id: Option<u64>, message: &[u8]) -> alloc::vec::Vec<u8> {
     let mut e = WireEncoder::to_vec();
-    let _ = (|| -> crate::Result<()> {
+    let _ = (|| -> fval::Result<()> {
         e.begin_tagged()?;
         if let Some(id) = id {
             e.u64(3)?;
@@ -661,8 +737,9 @@ pub fn encode_error_header(id: Option<u64>, message: &[u8]) -> alloc::vec::Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compat::{Writer, get_int};
-    use crate::wire::Encoder;
+    use crate::pool::{PacketPool, StaticPool};
+    use fval::compat::{Writer, get_int};
+    use fval::wire::Encoder;
 
     #[test]
     fn single_pass_decode_prefix_finds_exact_body_offset_and_handles_partial_buffers() {
@@ -743,12 +820,95 @@ mod tests {
     fn malformed_and_non_map_headers_are_rejected_immediately() {
         assert_eq!(decode_envelope_prefix(&[0xff]), PrefixDecode::Invalid);
         assert_eq!(decode_envelope_prefix(&[0xfb]), PrefixDecode::Invalid);
-        // Integer or byte string at root (not TAGGED/MAP) is rejected on the first byte.
         assert_eq!(decode_envelope_prefix(&[0x01]), PrefixDecode::Invalid);
         assert_eq!(
             decode_envelope_prefix(&[0x82, 0x01, 0x02]),
             PrefixDecode::Invalid
         );
+    }
+
+    #[test]
+    fn envelope_last_wins_on_duplicate_and_aliased_routing_keys() {
+        let mut buf = [0u8; 128];
+        let mut enc_dup = Encoder::from_slice(&mut buf);
+        enc_dup.begin_map().unwrap();
+        enc_dup.u64(1).unwrap();
+        enc_dup.bytes(b"a").unwrap();
+        enc_dup.u64(1).unwrap();
+        enc_dup.bytes(b"b").unwrap();
+        enc_dup.u64(2).unwrap();
+        enc_dup.bytes(b"ping").unwrap();
+        enc_dup.end().unwrap();
+        let dup_len = enc_dup.len();
+        let rec = match decode_envelope_prefix(&buf[..dup_len]) {
+            PrefixDecode::Complete { record, .. } => record,
+            other => panic!("expected complete, got {other:?}"),
+        };
+        assert_eq!(rec.component, Some(Name::Text(b"b")));
+        assert_eq!(rec.method, Some(Name::Text(b"ping")));
+
+        for alias in [&b"component"[..], &b"path"[..]] {
+            let mut abuf = [0u8; 128];
+            let mut enc_alias = Encoder::from_slice(&mut abuf);
+            enc_alias.begin_map().unwrap();
+            enc_alias.bytes(alias).unwrap();
+            enc_alias.bytes(b"a").unwrap();
+            enc_alias.u64(1).unwrap();
+            enc_alias.bytes(b"b").unwrap();
+            enc_alias.bytes(b"method").unwrap();
+            enc_alias.bytes(b"ping").unwrap();
+            enc_alias.end().unwrap();
+            let alen = enc_alias.len();
+            let rec = match decode_envelope_prefix(&abuf[..alen]) {
+                PrefixDecode::Complete { record, .. } => record,
+                other => panic!("expected complete, got {other:?}"),
+            };
+            assert_eq!(rec.component, Some(Name::Text(b"b")));
+            assert_eq!(rec.method, Some(Name::Text(b"ping")));
+        }
+
+        // Unsorted + duplicate tags in TAGGED also use last-wins in Normal mode.
+        let mut tbuf = [0u8; 128];
+        let mut tagged_dup = Encoder::from_slice(&mut tbuf);
+        tagged_dup.begin_tagged().unwrap();
+        tagged_dup.u64(2).unwrap();
+        tagged_dup.bytes(b"old").unwrap();
+        tagged_dup.u64(1).unwrap();
+        tagged_dup.bytes(b"svc").unwrap();
+        tagged_dup.u64(2).unwrap();
+        tagged_dup.bytes(b"new").unwrap();
+        tagged_dup.end().unwrap();
+        let tlen = tagged_dup.len();
+        let tagged_rec = decode_any(&tbuf[..tlen]).unwrap();
+        assert_eq!(tagged_rec.component, Some(Name::Text(b"svc")));
+        assert_eq!(tagged_rec.method, Some(Name::Text(b"new")));
+
+        let mut dbuf = [0u8; 128];
+        let mut dev_dup = Encoder::from_slice(&mut dbuf);
+        dev_dup.begin_map().unwrap();
+        dev_dup.u64(1).unwrap();
+        dev_dup.u64(10).unwrap();
+        dev_dup.u64(2).unwrap();
+        dev_dup.u64(20).unwrap();
+        dev_dup.u64(1).unwrap();
+        dev_dup.u64(30).unwrap();
+        dev_dup.end().unwrap();
+        let dlen = dev_dup.len();
+        let dev_wire = &dbuf[..dlen];
+        match decode_device_request_prefix(dev_wire, 256) {
+            DevicePrefix::Complete { envelope, .. } => {
+                assert_eq!(envelope.component, 30);
+                assert_eq!(envelope.method, 20);
+            }
+            other => panic!("expected complete, got {other:?}"),
+        }
+        match decode_device_envelope_prefix(dev_wire) {
+            DevicePrefixDecode::Complete { record, .. } => {
+                assert_eq!(record.component, Some(30));
+                assert_eq!(record.method, Some(20));
+            }
+            other => panic!("expected complete, got {other:?}"),
+        }
     }
 
     #[test]
@@ -812,7 +972,6 @@ mod tests {
         assert_eq!(dev_rec.id, Some(42));
         assert_eq!(&wire[offset..], b"body");
 
-        // String keys are rejected by the numeric-only device variant:
         let mut str_buf = [0u8; 64];
         let mut se = Encoder::from_slice(&mut str_buf);
         se.begin_map().unwrap();
@@ -870,5 +1029,27 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn pool_packet_envelope_helpers_frame_zero_copy() {
+        let pool = StaticPool::<2>::new();
+        let mut req = (&pool).alloc().unwrap();
+        req.tail_mut().unwrap()[..4].copy_from_slice(b"BODY");
+        req.commit_tail(4).unwrap();
+        let hdr_len = prepend_numeric_header(&mut req, 8, 2, 77, None).unwrap();
+        let (rec, body_off) = decode_prefix(req.bytes()).unwrap();
+        assert_eq!(body_off, hdr_len);
+        assert_eq!(rec.component, Some(Name::Tag(8)));
+        assert_eq!(rec.method, Some(Name::Tag(2)));
+        assert_eq!(rec.id, Some(77));
+        assert_eq!(&req.bytes()[body_off..], b"BODY");
+
+        let mut resp = (&pool).alloc().unwrap();
+        let used = encode_numeric_response_into(&mut resp, 8, 2, 77, &[0xf4, 0xff]).unwrap();
+        assert_eq!(resp.len(), used);
+        let r = decode_any(resp.bytes()).unwrap();
+        assert_eq!(r.id, Some(77));
+        assert_eq!(r.result, Some(&[0xf4, 0xff][..]));
     }
 }

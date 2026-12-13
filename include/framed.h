@@ -67,7 +67,9 @@ extern "C" {
 #define FVAL_EOM     13u
 #define FVAL_BOOL    14u
 
+#ifndef FVAL_OK
 #define FVAL_OK              0
+#endif
 #define FVAL_ERR_NEED_MORE  -1
 #define FVAL_ERR_INVALID    -2
 #define FVAL_ERR_TYPE       -3
@@ -316,6 +318,22 @@ static inline int fval_read_ext_arg(fval_r *r, uint8_t w, uint8_t min_u8, uint64
     return FVAL_OK;
 }
 
+/* Decode one framed uint head directly without recursing into fval_next (safe against F5 F5... bombs). */
+static inline int fval_read_uint_head(fval_r *r, uint64_t *out)
+{
+    if (r->len == 0) return FVAL_ERR_NEED_MORE;
+    const uint8_t b = *r->p++;
+    r->len--;
+    if (b < 0x80u) {
+        *out = (uint64_t)b;
+        return FVAL_OK;
+    }
+    if (b >= FVAL_OP_UINT_1 && b <= FVAL_OP_UINT_8) {
+        return fval_read_ext_arg(r, (uint8_t)(b & 3u), 128u, out);
+    }
+    return FVAL_ERR_INVALID;
+}
+
 static inline int fval_next(fval_r *r, fval_item *it)
 {
     if (r->len == 0) return FVAL_ERR_NEED_MORE;
@@ -403,15 +421,15 @@ static inline int fval_next(fval_r *r, fval_item *it)
         r->len -= 8u;
         return FVAL_OK;
     case FVAL_OP_VEC: {
-        fval_item s_it, c_it;
-        int rc = fval_next(r, &s_it);
+        uint64_t stride64 = 0, count64 = 0;
+        int rc = fval_read_uint_head(r, &stride64);
         if (rc != FVAL_OK) return rc;
-        if (s_it.type != FVAL_UINT || s_it.arg == 0 || s_it.arg > 0xFFFFFFFFULL) return FVAL_ERR_INVALID;
-        rc = fval_next(r, &c_it);
+        if (stride64 == 0 || stride64 > 0xFFFFFFFFULL) return FVAL_ERR_INVALID;
+        rc = fval_read_uint_head(r, &count64);
         if (rc != FVAL_OK) return rc;
-        if (c_it.type != FVAL_UINT || c_it.arg > 0xFFFFFFFFULL) return FVAL_ERR_INVALID;
-        const uint32_t stride = (uint32_t)s_it.arg;
-        const uint32_t count = (uint32_t)c_it.arg;
+        if (count64 > 0xFFFFFFFFULL) return FVAL_ERR_BOUNDS;
+        const uint32_t stride = (uint32_t)stride64;
+        const uint32_t count = (uint32_t)count64;
         if (count > r->len / stride) return (count > ((size_t)-1) / stride) ? FVAL_ERR_BOUNDS : FVAL_ERR_NEED_MORE;
         const size_t total = (size_t)stride * (size_t)count;
         it->type = FVAL_VEC;

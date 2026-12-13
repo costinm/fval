@@ -50,6 +50,7 @@ pub fn from_cbor_with_schema(schema: &Schema, type_idx: u32, cbor: &[u8]) -> Res
 /// Convert a Part 2 `Flat` buffer into RFC 8949 CBOR bytes using `schema` and `type_idx`.
 pub fn to_cbor_with_schema(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Vec<u8>> {
     let flat = Flat::from_bytes(flat_bytes)?;
+    flat.validate_all()?;
     let mut out = Vec::new();
     let mut enc = Encoder::new(&mut out);
     write_schema_cbor_msg(schema, type_idx, flat.root(), &mut enc, 0)?;
@@ -327,16 +328,33 @@ fn read_schema_field(
         return Ok(b.vec(stride, count, &raw)?);
     }
     if f.flags.has(FieldFlags::MAP) {
+        let key_ft = f
+            .flags
+            .map_key_ftype()?
+            .ok_or_else(|| ConvertError::Schema("MAP flag missing key_ftype".into()))?;
+        let kf = FieldDef {
+            tag: 1,
+            name: String::new(),
+            ftype: key_ft,
+            flags: if f.flags.has(FieldFlags::KEY_BIT64) {
+                FieldFlags::NONE.with(FieldFlags::BIT64)
+            } else {
+                FieldFlags::NONE
+            },
+            target: None,
+            defval: None,
+            meta: None,
+        };
         let len_opt = d.map().map_err(map_cbor_err)?;
         b.begin_map()?;
         if let Some(n) = len_opt {
             for _ in 0..n {
-                read_untyped(d, b, depth + 1)?;
+                read_schema_scalar(d, full, schema, &kf, b, depth + 1)?;
                 read_schema_scalar(d, full, schema, f, b, depth + 1)?;
             }
         } else {
             while d.datatype().map_err(map_cbor_err)? != Type::Break {
-                read_untyped(d, b, depth + 1)?;
+                read_schema_scalar(d, full, schema, &kf, b, depth + 1)?;
                 read_schema_scalar(d, full, schema, f, b, depth + 1)?;
             }
             d.skip().map_err(map_cbor_err)?;
@@ -373,13 +391,85 @@ fn read_schema_scalar(
     b: &mut Builder<VecStorage, Vec<StagedSlot>>,
     depth: usize,
 ) -> Result<()> {
-    if f.ftype == FieldType::Tagged {
-        let target = f
-            .target
-            .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
-        return read_schema_msg(d, full, schema, target, b, depth);
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
     }
-    read_untyped(d, b, depth)
+    let bit64 = f.flags.has(FieldFlags::BIT64);
+    let ty = d.datatype().map_err(map_cbor_err)?;
+    match f.ftype {
+        FieldType::Bool => match ty {
+            Type::Bool => Ok(b.bool(d.bool().map_err(map_cbor_err)?)?),
+            _ => Err(ConvertError::Cbor(format!(
+                "expected CBOR bool for {}, got {ty:?}",
+                f.name
+            ))),
+        },
+        FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 | FieldType::Enum => {
+            let v = match ty {
+                Type::U8 | Type::U16 | Type::U32 | Type::U64 => i64::try_from(d.u64().map_err(map_cbor_err)?)
+                    .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
+                    d.i64().map_err(map_cbor_err)?
+                }
+                _ => {
+                    return Err(ConvertError::Cbor(format!(
+                        "expected CBOR integer for {}, got {ty:?}",
+                        f.name
+                    )));
+                }
+            };
+            if !bit64 && f.ftype != FieldType::Sfixed64 && i32::try_from(v).is_err() {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(b.i64(v)?)
+        }
+        FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => {
+            let v = match ty {
+                Type::U8 | Type::U16 | Type::U32 | Type::U64 => d.u64().map_err(map_cbor_err)?,
+                _ => {
+                    return Err(ConvertError::Cbor(format!(
+                        "expected CBOR uint for {}, got {ty:?}",
+                        f.name
+                    )));
+                }
+            };
+            if !bit64 && f.ftype != FieldType::Fixed64 && u32::try_from(v).is_err() {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(b.u64(v)?)
+        }
+        FieldType::F32 => match ty {
+            Type::F16 | Type::F32 => Ok(b.f32(d.f32().map_err(map_cbor_err)?)?),
+            Type::F64 => Ok(b.f32(d.f64().map_err(map_cbor_err)? as f32)?),
+            _ => Err(ConvertError::Cbor(format!(
+                "expected CBOR float for {}, got {ty:?}",
+                f.name
+            ))),
+        },
+        FieldType::F64 => match ty {
+            Type::F16 | Type::F32 => Ok(b.f64(d.f32().map_err(map_cbor_err)? as f64)?),
+            Type::F64 => Ok(b.f64(d.f64().map_err(map_cbor_err)?)?),
+            _ => Err(ConvertError::Cbor(format!(
+                "expected CBOR double for {}, got {ty:?}",
+                f.name
+            ))),
+        },
+        FieldType::String => {
+            let raw = read_bytes_or_text(d, true)?;
+            Ok(b.bytes(&raw)?)
+        }
+        FieldType::Bytes => {
+            let raw = read_bytes_or_text(d, false)?;
+            Ok(b.bytes(&raw)?)
+        }
+        FieldType::Tagged => {
+            let target = f
+                .target
+                .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
+            read_schema_msg(d, full, schema, target, b, depth)
+        }
+        FieldType::Any => read_untyped(d, b, depth),
+    }
 }
 
 fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usize) -> Result<()> {
@@ -489,7 +579,11 @@ fn write_schema_cbor_field(
             tag: 1,
             name: String::new(),
             ftype: key_ft,
-            flags: FieldFlags::NONE,
+            flags: if f.flags.has(FieldFlags::KEY_BIT64) {
+                FieldFlags::NONE.with(FieldFlags::BIT64)
+            } else {
+                FieldFlags::NONE
+            },
             target: None,
             defval: None,
             meta: None,

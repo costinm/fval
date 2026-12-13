@@ -387,6 +387,20 @@ impl<S: Sink> Encoder<S> {
         self.sink.write_byte(op::EOM)
     }
 
+    /// Begin a homogeneous fixed-stride array `VEC` (`0xF5`, `stride > 0`, `count`)
+    /// so callers can stream `stride * count` raw LE payload bytes directly into the sink.
+    pub fn begin_vec(&mut self, stride: u32, count: u32) -> Result<()> {
+        if stride == 0 {
+            return Err(Error::Invalid);
+        }
+        let _ = (stride as usize)
+            .checked_mul(count as usize)
+            .ok_or(Error::Bounds)?;
+        self.sink.write_byte(op::VEC)?;
+        self.u64(stride as u64)?;
+        self.u64(count as u64)
+    }
+
     /// Encode a homogeneous fixed-stride array `VEC` (`0xF5`, `stride > 0`, `count`, raw LE bytes).
     pub fn vec(&mut self, stride: u32, count: u32, raw: &[u8]) -> Result<()> {
         if stride == 0 {
@@ -398,9 +412,7 @@ impl<S: Sink> Encoder<S> {
         if raw.len() != expected {
             return Err(Error::Bounds);
         }
-        self.sink.write_byte(op::VEC)?;
-        self.u64(stride as u64)?;
-        self.u64(count as u64)?;
+        self.begin_vec(stride, count)?;
         self.sink.write_bytes(raw)
     }
 
@@ -642,6 +654,26 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline]
+    fn read_uint_head(&mut self) -> Result<u64> {
+        let b = self.take_byte()?;
+        if b < 0x80 {
+            return Ok(b as u64);
+        }
+        if (op::UINT_1..=op::UINT_8).contains(&b) {
+            return self.read_ext_arg(b & 3, 128);
+        }
+        if b == op::BREAK
+            || b == op::EOM
+            || (0xEC..=0xEF).contains(&b)
+            || b == 0xF6
+            || (0xFB..=0xFD).contains(&b)
+        {
+            return Err(Error::Invalid);
+        }
+        Err(Error::TypeMismatch)
+    }
+
     /// Pull the next Part 1 token. Enforces minimal widths and negative range.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Token<'a>> {
@@ -676,8 +708,8 @@ impl<'a> Decoder<'a> {
             op::MAP => Ok(Token::BeginMap),
             op::TAGGED => Ok(Token::BeginTagged),
             op::VEC => {
-                let stride_u64 = self.u64()?;
-                let count_u64 = self.u64()?;
+                let stride_u64 = self.read_uint_head()?;
+                let count_u64 = self.read_uint_head()?;
                 let stride = u32::try_from(stride_u64).map_err(|_| Error::Bounds)?;
                 let count = u32::try_from(count_u64).map_err(|_| Error::Bounds)?;
                 if stride == 0 {
@@ -927,20 +959,26 @@ impl<'a> Decoder<'a> {
         Ok(Some(tag))
     }
 
-    /// Find `target` inside an open `TAGGED` container (cursor right after `0xF4`).
-    /// Works on both unsorted and sorted `TAGGED` containers.
-    /// On `Ok(true)`, the cursor sits at the value for `target`.
+    /// Find the last occurrence of `target` inside an open `TAGGED` container (**last value wins**,
+    /// cursor right after `0xF4`). Works on both unsorted and sorted `TAGGED` containers.
+    /// On `Ok(true)`, the cursor sits at the last matching field's value.
     pub fn find_tag(&mut self, target: u32) -> Result<bool> {
         if target == 0 || target > MAX_TAG {
             return Err(Error::TagOrder);
         }
+        let mut last_pos: Option<usize> = None;
         while let Some(tag) = self.next_tag()? {
             if tag == target {
-                return Ok(true);
+                last_pos = Some(self.position());
             }
             self.skip()?;
         }
-        Ok(false)
+        if let Some(pos) = last_pos {
+            self.set_position(pos);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Find `target` inside a canonical/sorted `TAGGED` container, validating strictly ascending tags

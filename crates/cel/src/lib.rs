@@ -2,17 +2,21 @@
 #![warn(missing_docs)]
 //! Types for the micro-CEL evaluator.
 //!
-//! CBOR maps have at most [`MAX_MAP_ENTRIES`] entries and scalar keys only
-//! (integer, boolean, null, text, or bytes). Presence checks support both field
-//! selection and the index extension: only a missing final lookup becomes
-//! false; errors evaluating the receiver or index propagate. Container equality
-//! work is bounded by input limits but is not fully metered.
+//! Values have at most [`MAX_MAP_ENTRIES`] entries per map, scalar keys only
+//! (integer, boolean, text, or bytes), and use last-wins semantics for repeated
+//! keys (matching Protobuf maps and `fval` Normal mode). Validation and evaluation
+//! are strictly iterative with O(1) native stack usage (no recursion or heap
+//! allocation in core `eval`/`check`), suitable for FreeRTOS/embedded stacks.
+//! Presence checks support both field selection and the index extension: only a
+//! missing final lookup becomes false; errors evaluating the receiver or index
+//! propagate. Container equality work is bounded by input limits.
 
 pub mod support;
 pub use support::encoding::{validate_data, validate_flat_data, validate_indexed_wire_data};
+use core::mem::{MaybeUninit, align_of, size_of};
 use support::encoding::{
-    Container, Val, array, constant, encoded_len, equal, fields, list_contains, list_len,
-    lookup, lookup_tag, map_len, node, one, required, static_int, take, uint, val_eq,
+    Container, Val, array, charge_work, constant, encoded_len, equal, fields, list_contains,
+    list_len, lookup, lookup_tag, map_len, node, one, required, static_int, take, uint,
     validate_flat_value, validate_indexed_wire_value, validate_value, value, write_val,
 };
 
@@ -158,9 +162,27 @@ fn boolean(v: Val<'_>) -> Result<bool, Code> {
         Err(Code::Type)
     }
 }
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || (needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle))
+fn contains(hay: &[u8], needle: &[u8], work: &mut u32) -> Result<bool, Code> {
+    if needle.is_empty() {
+        return Ok(true);
+    }
+    if needle.len() > hay.len() {
+        return Ok(false);
+    }
+    let first = needle[0];
+    let tail = &needle[1..];
+    for (idx, &w) in hay[..=hay.len() - needle.len()].iter().enumerate() {
+        if (idx & 15) == 0 {
+            charge_work(work, 1)?;
+        }
+        if w == first {
+            charge_work(work, (tail.len() / 32) as u32 + 1)?;
+            if &hay[idx + 1..idx + needle.len()] == tail {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 fn arity(id: u64) -> Result<usize, Code> {
     match id {
@@ -171,23 +193,31 @@ fn arity(id: u64) -> Result<usize, Code> {
     }
 }
 
-fn select_value<'a>(operand: Val<'a>, field: Item<'_>) -> Result<Val<'a>, Code> {
+fn select_value<'a>(
+    operand: Val<'a>,
+    field: Item<'_>,
+    work: &mut u32,
+) -> Result<Val<'a>, Code> {
     match (operand, field) {
-        (Val::Map(m), Item::Uint(n)) => lookup_tag(m, n),
-        (Val::Map(m), Item::Bytes(s)) => lookup(m, Val::Text(s)),
-        (Val::List(m), Item::Uint(n)) => {
-            lookup(m, Val::Int(i32::try_from(n).map_err(|_| Code::NotFound)?))
-        }
+        (Val::Map(m), Item::Uint(n)) => lookup_tag(m, n, work),
+        (Val::Map(m), Item::Bytes(s)) => lookup(m, Val::Text(s), work),
+        (Val::List(m), Item::Uint(n)) => lookup(
+            m,
+            Val::Int(i32::try_from(n).map_err(|_| Code::NotFound)?),
+            work,
+        ),
         (Val::Map(_) | Val::List(_), _) => Err(Code::Malformed),
         _ => Err(Code::Type),
     }
 }
 
+#[inline(never)]
 pub(crate) fn apply<'a>(
     id: u64,
     a: Val<'a>,
     b: Option<Val<'a>>,
     arena: &mut Arena<'a>,
+    work: &mut u32,
 ) -> Result<Val<'a>, Code> {
     match id {
         3 => return Ok(Val::Bool(!boolean(a)?)),
@@ -199,13 +229,16 @@ pub(crate) fn apply<'a>(
         }
         19 => {
             let n = match a {
-                Val::Text(s) => core::str::from_utf8(s)
-                    .map_err(|_| Code::Malformed)?
-                    .chars()
-                    .count(),
+                Val::Text(s) => {
+                    charge_work(work, 1 + (s.len() / 64) as u32)?;
+                    core::str::from_utf8(s)
+                        .map_err(|_| Code::Malformed)?
+                        .chars()
+                        .count()
+                }
                 Val::Bytes(s) => s.len(),
                 Val::List(s) => list_len(s)?,
-                Val::Map(s) => map_len(s)?,
+                Val::Map(s) => map_len(s, work)?,
                 _ => return Err(Code::Type),
             };
             return Ok(Val::Int(i32::try_from(n).map_err(|_| Code::Size)?));
@@ -217,11 +250,14 @@ pub(crate) fn apply<'a>(
         return Err(Code::Type);
     }
     match id {
-        5 | 6 => Ok(Val::Bool(equal(a, b)? == (id == 5))),
+        5 | 6 => Ok(Val::Bool(equal(a, b, work)? == (id == 5))),
         7..=10 => {
             let ord = match (a, b) {
                 (Val::Int(x), Val::Int(y)) => x.cmp(&y),
-                (Val::Text(x), Val::Text(y)) | (Val::Bytes(x), Val::Bytes(y)) => x.cmp(y),
+                (Val::Text(x), Val::Text(y)) | (Val::Bytes(x), Val::Bytes(y)) => {
+                    charge_work(work, 1 + (x.len().min(y.len()) / 64) as u32)?;
+                    x.cmp(y)
+                }
                 _ => return Err(Code::Type),
             };
             Ok(Val::Bool(match id {
@@ -233,9 +269,9 @@ pub(crate) fn apply<'a>(
         }
         11 => {
             let found = match b {
-                Val::Text(s) | Val::Bytes(s) => contains(s, string(a)?),
-                Val::List(c) => list_contains(c, a)?,
-                Val::Map(s) => match lookup(s, a) {
+                Val::Text(s) | Val::Bytes(s) => contains(s, string(a)?, work)?,
+                Val::List(c) => list_contains(c, a, work)?,
+                Val::Map(s) => match lookup(s, a, work) {
                     Ok(_) => true,
                     Err(Code::NotFound) => false,
                     Err(e) => return Err(e),
@@ -247,6 +283,7 @@ pub(crate) fn apply<'a>(
         12 => match (a, b) {
             (Val::Int(x), Val::Int(y)) => Ok(Val::Int(x.checked_add(y).ok_or(Code::Arith)?)),
             (Val::Text(x), Val::Text(y)) | (Val::Bytes(x), Val::Bytes(y)) => {
+                charge_work(work, 1 + ((x.len().saturating_add(y.len())) / 64) as u32)?;
                 let n = x.len().checked_add(y.len()).ok_or(Code::Size)?;
                 let buf = arena.alloc(n).ok_or(Code::Size)?;
                 buf[..x.len()].copy_from_slice(x);
@@ -274,19 +311,101 @@ pub(crate) fn apply<'a>(
             ))
         }
         18 => match a {
-            Val::Map(s) | Val::List(s) => lookup(s, b),
+            Val::Map(s) | Val::List(s) => lookup(s, b, work),
             _ => Err(Code::Type),
         },
         20..=22 => {
             let (x, y) = (string(a)?, string(b)?);
             Ok(Val::Bool(match id {
-                20 => x.starts_with(y),
-                21 => x.ends_with(y),
-                _ => contains(x, y),
+                20 => {
+                    charge_work(work, 1 + (y.len() / 64) as u32)?;
+                    x.starts_with(y)
+                }
+                21 => {
+                    charge_work(work, 1 + (y.len() / 64) as u32)?;
+                    x.ends_with(y)
+                }
+                _ => contains(x, y, work)?,
             }))
         }
         _ => Err(Code::Unsupported),
     }
+}
+
+type Span = (u16, u16);
+
+#[inline]
+fn ast_span(ast: &[u8], sub: &[u8]) -> Result<Span, Code> {
+    let base = ast.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
+    let start = ptr.checked_sub(base).ok_or(Code::Malformed)?;
+    let end = start.checked_add(sub.len()).ok_or(Code::Malformed)?;
+    if end > ast.len() {
+        return Err(Code::Malformed);
+    }
+    let s = u16::try_from(start).map_err(|_| Code::Size)?;
+    let e = u16::try_from(end).map_err(|_| Code::Size)?;
+    Ok((s, e))
+}
+
+#[inline]
+fn next_container_elem(
+    ast: &[u8],
+    r: &mut fval::compat::Reader<'_>,
+    map: bool,
+) -> Result<(Span, Span), Code> {
+    if map {
+        let (count, mut pair) = array(take(r)?)?;
+        if count != 2 {
+            return Err(Code::Malformed);
+        }
+        let k = take(&mut pair)?;
+        match one(k)? {
+            Item::Bytes(_) | Item::Uint(_) | Item::Neg(_) => {
+                value(k)?;
+            }
+            _ => return Err(Code::Malformed),
+        }
+        let e = take(&mut pair)?;
+        if !pair.rest().is_empty() {
+            return Err(Code::Malformed);
+        }
+        Ok((ast_span(ast, k)?, ast_span(ast, e)?))
+    } else {
+        Ok(((0, 0), ast_span(ast, take(r)?)?))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EvalState<'a> {
+    Select { field: Span },
+    HasSelect { field: Span },
+    HasIndexA { idx: Span },
+    HasIndexB { receiver: Val<'a> },
+    LogicA { id: u8, rhs: Span },
+    LogicB { id: u8, left_err: Option<Code> },
+    Ternary { t_span: Span, f_span: Span },
+    Unary { id: u8 },
+    BinA { id: u8, rhs: Span },
+    BinB { id: u8, lhs: Val<'a> },
+    InvokeA { arg1: Span, arg2: Span },
+    InvokeB { comp: i32, arg2: Span },
+    InvokeC { comp: i32, method: i32 },
+    Container {
+        map: bool,
+        n: u16,
+        idx: u16,
+        desc_off: u32,
+        total_len: u32,
+        cur_key: Span,
+        rem: Span,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct EvalEntry<'a> {
+    depth: u8,
+    state: EvalState<'a>,
 }
 
 struct Engine<'a, I> {
@@ -294,281 +413,641 @@ struct Engine<'a, I> {
     arena: Arena<'a>,
     limits: Limits,
     left: u32,
+    work: u32,
     inv: &'a mut I,
 }
+
 impl<'a, I: Invoke> Engine<'a, I> {
-    fn eval(&mut self, ast: &'a [u8], depth: u32) -> Result<Val<'a>, Code> {
-        // Hard ceiling protects the native stack even with hostile caller limits.
-        if depth > self.limits.max_depth || depth > 128 {
-            return Err(Code::Depth);
-        }
-        self.left = self.left.checked_sub(1).ok_or(Code::Nodes)?;
-        let (kind, p) = node(ast)?;
-        match kind {
-            1 => constant(p),
-            2 => {
-                let f = fields(p)?;
-                let tag = uint(required(&f, 1)?)?;
-                if f[2].is_some() || f[3].is_some() {
-                    return Err(Code::Malformed);
+    #[inline(never)]
+    fn eval_iterative(
+        &mut self,
+        ast: &'a [u8],
+        frames: &mut [MaybeUninit<EvalEntry<'a>>],
+    ) -> Result<Val<'a>, Code> {
+        let mut sp = 0usize;
+        let mut cur_expr: Option<(Span, u32)> = Some(((0, ast.len() as u16), 1));
+        let word = size_of::<usize>();
+
+        loop {
+            let mut result: Result<Val<'a>, Code> = 'dispatch: loop {
+                let (expr_span, depth) = match cur_expr.take() {
+                    Some(x) => x,
+                    None => break 'dispatch Err(Code::Malformed),
+                };
+                if depth > self.limits.max_depth || depth > 128 {
+                    break 'dispatch Err(Code::Depth);
                 }
-                lookup_tag(self.vars, tag)
+                match self.left.checked_sub(1) {
+                    Some(rem) => self.left = rem,
+                    None => break 'dispatch Err(Code::Nodes),
+                }
+                let node_slice = &ast[expr_span.0 as usize..expr_span.1 as usize];
+                let (kind, p) = match node(node_slice) {
+                    Ok(v) => v,
+                    Err(e) => break 'dispatch Err(e),
+                };
+                match kind {
+                    1 => break 'dispatch constant(p),
+                    2 => {
+                        let res = (|| {
+                            let f = fields(p)?;
+                            let tag = uint(required(&f, 1)?)?;
+                            if f[2].is_some() || f[3].is_some() {
+                                return Err(Code::Malformed);
+                            }
+                            lookup_tag(self.vars, tag, &mut self.work)
+                        })();
+                        break 'dispatch res;
+                    }
+                    3 => {
+                        let prep = (|| {
+                            let f = fields(p)?;
+                            if f[3].is_some() {
+                                return Err(Code::Malformed);
+                            }
+                            let op_span = ast_span(ast, required(&f, 1)?)?;
+                            let field_span = ast_span(ast, required(&f, 2)?)?;
+                            Ok((op_span, field_span))
+                        })();
+                        match prep {
+                            Ok((op_span, field_span)) => {
+                                let Some(slot) = frames.get_mut(sp) else {
+                                    break 'dispatch Err(Code::Depth);
+                                };
+                                slot.write(EvalEntry {
+                                    depth: depth as u8,
+                                    state: EvalState::Select { field: field_span },
+                                });
+                                sp += 1;
+                                cur_expr = Some((op_span, depth + 1));
+                            }
+                            Err(e) => break 'dispatch Err(e),
+                        }
+                    }
+                    4 => {
+                        let prep: Result<Option<(EvalState<'a>, Span, u32)>, Code> = (|| {
+                            let f = fields(p)?;
+                            let id = uint(required(&f, 1)?)?;
+                            let expected = arity(id)?;
+                            let (n, mut r) = array(required(&f, 2)?)?;
+                            let target = f[3];
+                            if n.checked_add(usize::from(target.is_some())) != Some(expected) {
+                                return Err(Code::Malformed);
+                            }
+                            let mut args = [None; 3];
+                            let mut offset = 0;
+                            if let Some(t) = target {
+                                args[0] = Some(t);
+                                offset = 1;
+                            }
+                            for i in 0..n {
+                                args[i + offset] = Some(take(&mut r)?);
+                            }
+                            if !r.rest().is_empty() {
+                                return Err(Code::Malformed);
+                            }
+                            if id == 23 {
+                                static_int(args[0].ok_or(Code::Malformed)?)?;
+                                static_int(args[1].ok_or(Code::Malformed)?)?;
+                            }
+                            if id == 24 {
+                                let has_arg = args[0].ok_or(Code::Malformed)?;
+                                let (hk, hp) = node(has_arg)?;
+                                // Charge the presence operand node, as ordinary evaluation does.
+                                if depth + 1 > self.limits.max_depth || depth + 1 > 128 {
+                                    return Err(Code::Depth);
+                                }
+                                self.left = self.left.checked_sub(1).ok_or(Code::Nodes)?;
+                                if hk == 3 {
+                                    let hf = fields(hp)?;
+                                    let op_span = ast_span(ast, required(&hf, 1)?)?;
+                                    let field_span = ast_span(ast, required(&hf, 2)?)?;
+                                    return Ok(Some((
+                                        EvalState::HasSelect { field: field_span },
+                                        op_span,
+                                        depth + 2,
+                                    )));
+                                } else if hk == 4 {
+                                    let hf = fields(hp)?;
+                                    if uint(required(&hf, 1)?)? != 18 {
+                                        return Err(Code::Malformed);
+                                    }
+                                    let (_, mut hr) = array(required(&hf, 2)?)?;
+                                    let (receiver, index) = if let Some(t) = hf[3] {
+                                        (t, take(&mut hr)?)
+                                    } else {
+                                        (take(&mut hr)?, take(&mut hr)?)
+                                    };
+                                    return Ok(Some((
+                                        EvalState::HasIndexA {
+                                            idx: ast_span(ast, index)?,
+                                        },
+                                        ast_span(ast, receiver)?,
+                                        depth + 2,
+                                    )));
+                                } else {
+                                    return Err(Code::Malformed);
+                                }
+                            }
+                            let a0 = ast_span(ast, args[0].ok_or(Code::Malformed)?)?;
+                            let state = if id == 1 || id == 2 {
+                                EvalState::LogicA {
+                                    id: id as u8,
+                                    rhs: ast_span(ast, args[1].ok_or(Code::Malformed)?)?,
+                                }
+                            } else if id == 4 {
+                                EvalState::Ternary {
+                                    t_span: ast_span(ast, args[1].ok_or(Code::Malformed)?)?,
+                                    f_span: ast_span(ast, args[2].ok_or(Code::Malformed)?)?,
+                                }
+                            } else if matches!(id, 3 | 13 | 19) {
+                                EvalState::Unary { id: id as u8 }
+                            } else if id == 23 {
+                                EvalState::InvokeA {
+                                    arg1: ast_span(ast, args[1].ok_or(Code::Malformed)?)?,
+                                    arg2: ast_span(ast, args[2].ok_or(Code::Malformed)?)?,
+                                }
+                            } else {
+                                EvalState::BinA {
+                                    id: id as u8,
+                                    rhs: ast_span(ast, args[1].ok_or(Code::Malformed)?)?,
+                                }
+                            };
+                            Ok(Some((state, a0, depth + 1)))
+                        })();
+                        match prep {
+                            Ok(Some((state, child_span, child_depth))) => {
+                                let Some(slot) = frames.get_mut(sp) else {
+                                    break 'dispatch Err(Code::Depth);
+                                };
+                                slot.write(EvalEntry {
+                                    depth: depth as u8,
+                                    state,
+                                });
+                                sp += 1;
+                                cur_expr = Some((child_span, child_depth));
+                            }
+                            Ok(None) => unreachable!(),
+                            Err(e) => break 'dispatch Err(e),
+                        }
+                    }
+                    5 | 6 => {
+                        enum Prep<'a> {
+                            Empty(Val<'a>),
+                            Push(EvalState<'a>, Span),
+                        }
+                        let map = kind == 6;
+                        let prep = (|| -> Result<Prep<'a>, Code> {
+                            let f = fields(p)?;
+                            if f[2].is_some() || f[3].is_some() {
+                                return Err(Code::Malformed);
+                            }
+                            let (n, mut r) = array(required(&f, 1)?)?;
+                            if n > 128 {
+                                return Err(Code::Size);
+                            }
+                            if n == 0 {
+                                if !r.rest().is_empty() {
+                                    return Err(Code::Malformed);
+                                }
+                                let buf = self.arena.alloc(2).ok_or(Code::Size)?;
+                                buf[0] = if map {
+                                    fval::wire::op::MAP
+                                } else {
+                                    fval::wire::op::LIST
+                                };
+                                buf[1] = fval::wire::op::BREAK;
+                                return Ok(Prep::Empty(if map {
+                                    Val::Map(Container::Wire(buf))
+                                } else {
+                                    Val::List(Container::Wire(buf))
+                                }));
+                            }
+                            let desc_bytes = n.checked_mul(2 * word).ok_or(Code::Size)?;
+                            let desc_off = self.arena.used();
+                            let _ = self.arena.alloc(desc_bytes).ok_or(Code::Size)?;
+                            let (cur_key, expr_span) = next_container_elem(ast, &mut r, map)?;
+                            let rem = ast_span(ast, r.rest())?;
+                            Ok(Prep::Push(
+                                EvalState::Container {
+                                    map,
+                                    n: n as u16,
+                                    idx: 0,
+                                    desc_off: u32::try_from(desc_off).map_err(|_| Code::Size)?,
+                                    total_len: 9,
+                                    cur_key,
+                                    rem,
+                                },
+                                expr_span,
+                            ))
+                        })();
+                        match prep {
+                            Ok(Prep::Empty(val)) => break 'dispatch Ok(val),
+                            Ok(Prep::Push(state, first_expr)) => {
+                                let Some(slot) = frames.get_mut(sp) else {
+                                    break 'dispatch Err(Code::Depth);
+                                };
+                                slot.write(EvalEntry {
+                                    depth: depth as u8,
+                                    state,
+                                });
+                                sp += 1;
+                                cur_expr = Some((first_expr, depth + 1));
+                            }
+                            Err(e) => break 'dispatch Err(e),
+                        }
+                    }
+                    _ => break 'dispatch Err(Code::Malformed),
+                }
+            };
+
+            // Unwind frames until either empty (return final result) or a frame dispatches next child.
+            let mut next_child: Option<(Span, u32)> = None;
+            loop {
+                if sp == 0 {
+                    return result;
+                }
+                sp -= 1;
+                // SAFETY: `frames[sp]` was initialized before `sp` was incremented.
+                let entry = unsafe { frames[sp].assume_init() };
+                let depth = entry.depth as u32;
+
+                result = match entry.state {
+                    EvalState::Select { field } => match result {
+                        Ok(operand) => (|| {
+                            let item = one(&ast[field.0 as usize..field.1 as usize])?;
+                            select_value(operand, item, &mut self.work)
+                        })(),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::HasSelect { field } => match result {
+                        Ok(operand) => (|| {
+                            let item = one(&ast[field.0 as usize..field.1 as usize])?;
+                            match select_value(operand, item, &mut self.work) {
+                                Ok(_) => Ok(Val::Bool(true)),
+                                Err(Code::NotFound) => Ok(Val::Bool(false)),
+                                Err(e) => Err(e),
+                            }
+                        })(),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::HasIndexA { idx } => match result {
+                        Ok(receiver) => {
+                            let Some(slot) = frames.get_mut(sp) else {
+                                return Err(Code::Depth);
+                            };
+                            slot.write(EvalEntry {
+                                depth: entry.depth,
+                                state: EvalState::HasIndexB { receiver },
+                            });
+                            sp += 1;
+                            next_child = Some((idx, depth + 2));
+                            break;
+                        }
+                        Err(e) => Err(e),
+                    },
+                    EvalState::HasIndexB { receiver } => match result {
+                        Ok(index) => match match receiver {
+                            Val::Map(s) | Val::List(s) => lookup(s, index, &mut self.work),
+                            _ => Err(Code::Type),
+                        } {
+                            Ok(_) => Ok(Val::Bool(true)),
+                            Err(Code::NotFound) => Ok(Val::Bool(false)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                    EvalState::LogicA { id, rhs } => {
+                        let left = result.and_then(boolean);
+                        let absorb = id == 1;
+                        match left {
+                            Err(e)
+                                if !matches!(
+                                    e,
+                                    Code::NotFound | Code::Type | Code::Arith | Code::Invoke(_)
+                                ) =>
+                            {
+                                Err(e)
+                            }
+                            Ok(b) if b == absorb => Ok(Val::Bool(absorb)),
+                            _ => {
+                                let Some(slot) = frames.get_mut(sp) else {
+                                    return Err(Code::Depth);
+                                };
+                                slot.write(EvalEntry {
+                                    depth: entry.depth,
+                                    state: EvalState::LogicB {
+                                        id,
+                                        left_err: left.err(),
+                                    },
+                                });
+                                sp += 1;
+                                next_child = Some((rhs, depth + 1));
+                                break;
+                            }
+                        }
+                    }
+                    EvalState::LogicB { id, left_err } => {
+                        let right = result.and_then(boolean);
+                        let absorb = id == 1;
+                        match right {
+                            Err(e)
+                                if !matches!(
+                                    e,
+                                    Code::NotFound | Code::Type | Code::Arith | Code::Invoke(_)
+                                ) =>
+                            {
+                                Err(e)
+                            }
+                            Ok(b) if b == absorb => Ok(Val::Bool(absorb)),
+                            _ => match (left_err, right) {
+                                (Some(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                                _ => Ok(Val::Bool(!absorb)),
+                            },
+                        }
+                    }
+                    EvalState::Ternary { t_span, f_span } => match result.and_then(boolean) {
+                        Ok(cond) => {
+                            next_child = Some((if cond { t_span } else { f_span }, depth + 1));
+                            break;
+                        }
+                        Err(e) => Err(e),
+                    },
+                    EvalState::Unary { id } => match result {
+                        Ok(a) => apply(id as u64, a, None, &mut self.arena, &mut self.work),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::BinA { id, rhs } => match result {
+                        Ok(lhs) => {
+                            let Some(slot) = frames.get_mut(sp) else {
+                                return Err(Code::Depth);
+                            };
+                            slot.write(EvalEntry {
+                                depth: entry.depth,
+                                state: EvalState::BinB { id, lhs },
+                            });
+                            sp += 1;
+                            next_child = Some((rhs, depth + 1));
+                            break;
+                        }
+                        Err(e) => Err(e),
+                    },
+                    EvalState::BinB { id, lhs } => match result {
+                        Ok(b) => apply(id as u64, lhs, Some(b), &mut self.arena, &mut self.work),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::InvokeA { arg1, arg2 } => match result {
+                        Ok(Val::Int(comp)) => {
+                            let Some(slot) = frames.get_mut(sp) else {
+                                return Err(Code::Depth);
+                            };
+                            slot.write(EvalEntry {
+                                depth: entry.depth,
+                                state: EvalState::InvokeB { comp, arg2 },
+                            });
+                            sp += 1;
+                            next_child = Some((arg1, depth + 1));
+                            break;
+                        }
+                        Ok(_) => Err(Code::Type),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::InvokeB { comp, arg2 } => match result {
+                        Ok(Val::Int(method)) => {
+                            let Some(slot) = frames.get_mut(sp) else {
+                                return Err(Code::Depth);
+                            };
+                            slot.write(EvalEntry {
+                                depth: entry.depth,
+                                state: EvalState::InvokeC { comp, method },
+                            });
+                            sp += 1;
+                            next_child = Some((arg2, depth + 1));
+                            break;
+                        }
+                        Ok(_) => Err(Code::Type),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::InvokeC { comp, method } => match result {
+                        Ok(c) => self.eval_invoke(Val::Int(comp), Val::Int(method), c),
+                        Err(e) => Err(e),
+                    },
+                    EvalState::Container {
+                        map,
+                        n,
+                        idx,
+                        desc_off,
+                        total_len,
+                        cur_key,
+                        rem,
+                    } => match result {
+                        Ok(v) => {
+                            enum ContainerStep<'a> {
+                                Next(EvalState<'a>, Span),
+                                Done(u32),
+                            }
+                            let step = (|| -> Result<ContainerStep<'a>, Code> {
+                                let key = if cur_key.0 != cur_key.1 {
+                                    Some(&ast[cur_key.0 as usize..cur_key.1 as usize])
+                                } else {
+                                    None
+                                };
+                                let size = encoded_len(v)?
+                                    .checked_add(key.map_or(0, |k| k.len()))
+                                    .ok_or(Code::Size)?;
+                                let chunk_off = self.arena.used();
+                                let buf = self.arena.alloc(size).ok_or(Code::Size)?;
+                                let mut w = Writer::new(buf);
+                                if let Some(k) = key {
+                                    w.raw(k);
+                                }
+                                write_val(&mut w, v);
+                                let chunk_len = w.finish().ok_or(Code::Size)?.len();
+
+                                let mut desc_entry = [0u8; 2 * size_of::<usize>()];
+                                desc_entry[..word].copy_from_slice(&chunk_off.to_ne_bytes());
+                                desc_entry[word..].copy_from_slice(&chunk_len.to_ne_bytes());
+                                self.arena
+                                    .write_allocated(
+                                        desc_off as usize + (idx as usize) * 2 * word,
+                                        &desc_entry,
+                                    )
+                                    .ok_or(Code::Size)?;
+                                let total_len = u32::try_from(chunk_len)
+                                    .ok()
+                                    .and_then(|cl| total_len.checked_add(cl))
+                                    .ok_or(Code::Size)?;
+                                let next_idx = idx + 1;
+                                if next_idx < n {
+                                    let mut r = fval::compat::Reader::new(
+                                        &ast[rem.0 as usize..rem.1 as usize],
+                                    );
+                                    let (next_key, next_expr) =
+                                        next_container_elem(ast, &mut r, map)?;
+                                    let next_rem = ast_span(ast, r.rest())?;
+                                    return Ok(ContainerStep::Next(
+                                        EvalState::Container {
+                                            map,
+                                            n,
+                                            idx: next_idx,
+                                            desc_off,
+                                            total_len,
+                                            cur_key: next_key,
+                                            rem: next_rem,
+                                        },
+                                        next_expr,
+                                    ));
+                                }
+                                if rem.0 != rem.1 {
+                                    return Err(Code::Malformed);
+                                }
+                                Ok(ContainerStep::Done(total_len))
+                            })();
+                            match step {
+                                Ok(ContainerStep::Next(next_state, next_expr)) => {
+                                    let Some(slot) = frames.get_mut(sp) else {
+                                        return Err(Code::Depth);
+                                    };
+                                    slot.write(EvalEntry {
+                                        depth: entry.depth,
+                                        state: next_state,
+                                    });
+                                    sp += 1;
+                                    next_child = Some((next_expr, depth + 1));
+                                    break;
+                                }
+                                Ok(ContainerStep::Done(final_len)) => (|| {
+                                    let buf = self.arena.alloc(final_len as usize).ok_or(Code::Size)?;
+                                    let mut written = {
+                                        let mut w = Writer::new(&mut *buf);
+                                        if map {
+                                            w.begin_map();
+                                        } else {
+                                            w.begin_list();
+                                        }
+                                        w.finish().ok_or(Code::Size)?.len()
+                                    };
+                                    for j in 0..n as usize {
+                                        let mut desc_entry = [0u8; 2 * size_of::<usize>()];
+                                        self.arena
+                                            .copy_allocated(
+                                                desc_off as usize + j * 2 * word,
+                                                &mut desc_entry,
+                                            )
+                                            .ok_or(Code::Size)?;
+                                        let mut off_b = [0u8; size_of::<usize>()];
+                                        let mut sz_b = [0u8; size_of::<usize>()];
+                                        off_b.copy_from_slice(&desc_entry[..word]);
+                                        sz_b.copy_from_slice(&desc_entry[word..]);
+                                        let sz = usize::from_ne_bytes(sz_b);
+                                        let end = written.checked_add(sz).ok_or(Code::Size)?;
+                                        self.arena
+                                            .copy_allocated(
+                                                usize::from_ne_bytes(off_b),
+                                                buf.get_mut(written..end).ok_or(Code::Size)?,
+                                            )
+                                            .ok_or(Code::Size)?;
+                                        written = end;
+                                    }
+                                    *buf.get_mut(written).ok_or(Code::Size)? =
+                                        fval::wire::op::BREAK;
+                                    written += 1;
+                                    let data = &buf[..written];
+                                    validate_value(data, 0)?;
+                                    if map {
+                                        Ok(Val::Map(Container::Wire(data)))
+                                    } else {
+                                        Ok(Val::List(Container::Wire(data)))
+                                    }
+                                })(),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                if next_child.is_some() {
+                    break;
+                }
             }
-            3 => self.select(p, depth),
-            4 => self.call(p, depth),
-            5 | 6 => self.container(p, depth, kind == 6),
-            _ => Err(Code::Malformed),
+            cur_expr = next_child;
         }
-    }
-    fn select(&mut self, p: &'a [u8], depth: u32) -> Result<Val<'a>, Code> {
-        let f = fields(p)?;
-        if f[3].is_some() {
-            return Err(Code::Malformed);
-        }
-        let operand = self.eval(required(&f, 1)?, depth + 1)?;
-        let field = one(required(&f, 2)?)?;
-        select_value(operand, field)
     }
     #[inline(never)]
-    fn container(&mut self, p: &'a [u8], depth: u32, map: bool) -> Result<Val<'a>, Code> {
-        let f = fields(p)?;
-        if f[2].is_some() || f[3].is_some() {
-            return Err(Code::Malformed);
-        }
-        let (n, mut r) = array(required(&f, 1)?)?;
-        if n > 128 {
-            return Err(Code::Size);
-        }
-        // Descriptors live in scratch, not on each recursive evaluator frame.
-        let word = core::mem::size_of::<usize>();
-        let desc = self
-            .arena
-            .alloc(n.checked_mul(2 * word).ok_or(Code::Size)?)
-            .ok_or(Code::Size)?;
-        let mut len = 9usize;
-        for i in 0..n {
-            let (key, expr) = if map {
-                let (count, mut pair) = array(take(&mut r)?)?;
-                if count != 2 {
-                    return Err(Code::Malformed);
-                };
-                let k = take(&mut pair)?;
-                match one(k)? {
-                    Item::Bytes(_) | Item::Uint(_) | Item::Neg(_) => {
-                        value(k)?;
-                    }
-                    _ => return Err(Code::Malformed),
-                };
-                let e = take(&mut pair)?;
-                if !pair.rest().is_empty() {
-                    return Err(Code::Malformed);
-                };
-                (Some(k), e)
-            } else {
-                (None, take(&mut r)?)
-            };
-            let v = self.eval(expr, depth + 1)?;
-            let size = encoded_len(v)?
-                .checked_add(key.map_or(0, |k| k.len()))
-                .ok_or(Code::Size)?;
-            let offset = self.arena.used();
-            let buf = self.arena.alloc(size).ok_or(Code::Size)?;
-            let mut w = Writer::new(buf);
-            if let Some(k) = key {
-                w.raw(k);
-            }
-            write_val(&mut w, v);
-            let chunk = w.finish().ok_or(Code::Size)?;
-            let start = i * 2 * word;
-            desc[start..start + word].copy_from_slice(&offset.to_ne_bytes());
-            desc[start + word..start + 2 * word].copy_from_slice(&chunk.len().to_ne_bytes());
-            len = len.checked_add(chunk.len()).ok_or(Code::Size)?;
-        }
-        if !r.rest().is_empty() {
-            return Err(Code::Malformed);
-        }
-        let buf = self.arena.alloc(len).ok_or(Code::Size)?;
-        let mut written = {
-            let mut w = Writer::new(&mut *buf);
-            if map {
-                w.begin_map();
-            } else {
-                w.begin_list();
-            }
-            w.finish().ok_or(Code::Size)?.len()
+    fn eval_invoke(&mut self, a: Val<'a>, b: Val<'a>, c: Val<'a>) -> Result<Val<'a>, Code> {
+        let (Val::Int(comp), Val::Int(method), Val::Map(params)) = (a, b, c) else {
+            return Err(Code::Type);
         };
-        for d in desc.chunks_exact(2 * word) {
-            let mut offset = [0u8; core::mem::size_of::<usize>()];
-            let mut size = offset;
-            offset.copy_from_slice(&d[..word]);
-            size.copy_from_slice(&d[word..]);
-            let size = usize::from_ne_bytes(size);
-            let end = written.checked_add(size).ok_or(Code::Size)?;
-            self.arena
-                .copy_allocated(
-                    usize::from_ne_bytes(offset),
-                    buf.get_mut(written..end).ok_or(Code::Size)?,
-                )
-                .ok_or(Code::Size)?;
-            written = end;
-        }
-        *buf.get_mut(written).ok_or(Code::Size)? = fval::wire::op::BREAK;
-        written += 1;
-        let data = &buf[..written];
-        validate_value(data, 0)?;
-        if map {
-            Ok(Val::Map(Container::Wire(data)))
-        } else {
-            Ok(Val::List(Container::Wire(data)))
-        }
+        let params_wire = match params {
+            Container::Wire(p) => p,
+            Container::IndexedWire(iw, off) => iw
+                .val_at(off)
+                .and_then(|wv| wv.raw_value_bytes())
+                .map_err(|_| Code::Malformed)?,
+            Container::Flat(f, bw, wi) => {
+                let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
+                let need = encoded_len(c)?;
+                let pbuf = self.arena.alloc(need).ok_or(Code::Size)?;
+                let mut enc = fval::wire::Encoder::from_slice(pbuf);
+                fv.to_wire(&mut enc).map_err(|e| match e {
+                    fval::Error::BufFull => Code::Size,
+                    _ => Code::Malformed,
+                })?;
+                enc.finish_slice()
+            }
+        };
+        let len = self.arena.remaining() / 4;
+        let buf = self.arena.alloc(len).ok_or(Code::Size)?;
+        let result = self
+            .inv
+            .invoke(comp, method, params_wire, buf)
+            .map_err(Code::Invoke)?;
+        validate_value(result, 0)?;
+        value(result)
     }
-    fn call(&mut self, p: &'a [u8], depth: u32) -> Result<Val<'a>, Code> {
-        let f = fields(p)?;
-        let id = uint(required(&f, 1)?)?;
-        let expected = arity(id)?;
-        let (n, mut r) = array(required(&f, 2)?)?;
-        let target = f[3];
-        if n.checked_add(usize::from(target.is_some())) != Some(expected) {
-            return Err(Code::Malformed);
-        }
-        let mut args = [None; 3];
-        let mut offset = 0;
-        if let Some(t) = target {
-            args[0] = Some(t);
-            offset = 1;
-        }
-        for i in 0..n {
-            args[i + offset] = Some(take(&mut r)?);
-        }
-        if !r.rest().is_empty() {
-            return Err(Code::Malformed);
-        }
-        if id == 23 {
-            static_int(args[0].ok_or(Code::Malformed)?)?;
-            static_int(args[1].ok_or(Code::Malformed)?)?;
-        }
-        if id == 24 {
-            let expr = args[0].ok_or(Code::Malformed)?;
-            let (k, p) = node(expr)?;
-            // Charge the presence operand node, as ordinary evaluation does.
-            if depth + 1 > self.limits.max_depth || depth + 1 > 128 {
-                return Err(Code::Depth);
-            }
-            self.left = self.left.checked_sub(1).ok_or(Code::Nodes)?;
-            let result = if k == 3 {
-                let f = fields(p)?;
-                let operand = self.eval(required(&f, 1)?, depth + 2)?;
-                select_value(operand, one(required(&f, 2)?)?)
-            } else if k == 4 {
-                let f = fields(p)?;
-                if uint(required(&f, 1)?)? != 18 {
-                    return Err(Code::Malformed);
-                }
-                let (_, mut r) = array(required(&f, 2)?)?;
-                let (receiver, index) = if let Some(t) = f[3] {
-                    (t, take(&mut r)?)
-                } else {
-                    (take(&mut r)?, take(&mut r)?)
-                };
-                let receiver = self.eval(receiver, depth + 2)?;
-                let index = self.eval(index, depth + 2)?;
-                match receiver {
-                    Val::Map(s) | Val::List(s) => lookup(s, index),
-                    _ => Err(Code::Type),
-                }
-            } else {
-                return Err(Code::Malformed);
-            };
-            return match result {
-                Ok(_) => Ok(Val::Bool(true)),
-                Err(Code::NotFound) => Ok(Val::Bool(false)),
-                Err(e) => Err(e),
-            };
-        }
-        let first = self.eval(args[0].ok_or(Code::Malformed)?, depth + 1);
-        if id == 1 || id == 2 {
-            let left = first.and_then(boolean);
-            let absorb = id == 1;
-            match left {
-                Err(e)
-                    if !matches!(
-                        e,
-                        Code::NotFound | Code::Type | Code::Arith | Code::Invoke(_)
-                    ) =>
-                {
-                    return Err(e);
-                }
-                _ => {}
-            }
-            if left == Ok(absorb) {
-                return Ok(Val::Bool(absorb));
-            }
-            // The RHS runs exactly once unless the LHS is already absorbing.
-            let right = self
-                .eval(args[1].ok_or(Code::Malformed)?, depth + 1)
-                .and_then(boolean);
-            match right {
-                Err(e)
-                    if !matches!(
-                        e,
-                        Code::NotFound | Code::Type | Code::Arith | Code::Invoke(_)
-                    ) =>
-                {
-                    return Err(e);
-                }
-                _ => {}
-            }
-            if right == Ok(absorb) {
-                return Ok(Val::Bool(absorb));
-            }
-            return match (left, right) {
-                (Err(e), _) | (_, Err(e)) => Err(e),
-                _ => Ok(Val::Bool(!absorb)),
-            };
-        }
-        let a = first?;
-        if id == 4 {
-            let branch = if boolean(a)? { 1 } else { 2 };
-            return self.eval(args[branch].ok_or(Code::Malformed)?, depth + 1);
-        }
-        if matches!(id, 3 | 13 | 19) {
-            return apply(id, a, None, &mut self.arena);
-        }
-        let b = self.eval(args[1].ok_or(Code::Malformed)?, depth + 1)?;
-        if id == 23 {
-            let c = self.eval(args[2].ok_or(Code::Malformed)?, depth + 1)?;
-            let (Val::Int(comp), Val::Int(method), Val::Map(params)) = (a, b, c) else {
-                return Err(Code::Type);
-            };
-            let params_wire = match params {
-                Container::Wire(p) => p,
-                Container::IndexedWire(iw, off) => iw
-                    .val_at(off)
-                    .and_then(|wv| wv.raw_value_bytes())
-                    .map_err(|_| Code::Malformed)?,
-                Container::Flat(f, bw, wi) => {
-                    let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
-                    let need = encoded_len(c)?;
-                    let pbuf = self.arena.alloc(need).ok_or(Code::Size)?;
-                    let mut enc = fval::wire::Encoder::from_slice(pbuf);
-                    fv.to_wire(&mut enc).map_err(|e| match e {
-                        fval::Error::BufFull => Code::Size,
-                        _ => Code::Malformed,
-                    })?;
-                    enc.finish_slice()
-                }
-            };
-            let len = self.arena.remaining() / 4;
-            let buf = self.arena.alloc(len).ok_or(Code::Size)?;
-            let result = self
-                .inv
-                .invoke(comp, method, params_wire, buf)
-                .map_err(Code::Invoke)?;
-            validate_value(result, 0)?;
-            return value(result);
-        }
-        apply(id, a, Some(b), &mut self.arena)
+}
+
+#[inline(never)]
+fn eval_inner<'a, I: Invoke>(
+    ast: &'a [u8],
+    info: NodeInfo,
+    vars: Container<'a>,
+    scratch: &'a mut [u8],
+    limits: Limits,
+    inv: &'a mut I,
+) -> Result<Val<'a>, Code> {
+    let frame_count = (info.max_depth as usize).max(1);
+    let align_off = scratch.as_ptr().align_offset(align_of::<EvalEntry<'a>>());
+    if align_off > scratch.len() {
+        return Err(Code::Size);
     }
+    let aligned = &mut scratch[align_off..];
+    let frame_bytes = frame_count
+        .checked_mul(size_of::<EvalEntry<'a>>())
+        .ok_or(Code::Size)?;
+    if aligned.len() < frame_bytes {
+        return Err(Code::Size);
+    }
+    let (raw_frames, rest) = aligned.split_at_mut(frame_bytes);
+    // SAFETY: `raw_frames` is aligned to `align_of::<EvalEntry<'a>>()`, has exact byte size
+    // `frame_count * size_of::<EvalEntry<'a>>()`, and `MaybeUninit<EvalEntry<'a>>` needs no
+    // initialization or drop glue; `rest` is strictly disjoint.
+    let frames = unsafe {
+        core::slice::from_raw_parts_mut(
+            raw_frames.as_mut_ptr().cast::<MaybeUninit<EvalEntry<'a>>>(),
+            frame_count,
+        )
+    };
+    let mut e = Engine {
+        vars,
+        arena: Arena::new(rest),
+        limits,
+        left: limits.max_nodes,
+        work: limits.max_nodes.saturating_mul(64),
+        inv,
+    };
+    e.eval_iterative(ast, frames)
 }
 
 /// Evaluate an expression, returning one Part 1 value borrowed from `out`.
@@ -580,7 +1059,7 @@ pub fn eval<'o>(
     limits: Limits,
     inv: &mut impl Invoke,
 ) -> Result<&'o [u8], Code> {
-    check(ast, &limits)?;
+    let info = check(ast, &limits)?;
     if vars.len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
     }
@@ -588,14 +1067,7 @@ pub fn eval<'o>(
         return Err(Code::Malformed);
     }
     validate_value(vars, 0)?;
-    let mut e = Engine {
-        vars: Container::Wire(vars),
-        arena: Arena::new(scratch),
-        limits,
-        left: limits.max_nodes,
-        inv,
-    };
-    let v = e.eval(ast, 1)?;
+    let v = eval_inner(ast, info, Container::Wire(vars), scratch, limits, inv)?;
     let mut w = Writer::new(out);
     write_val(&mut w, v);
     w.finish().ok_or(Code::Size)
@@ -611,7 +1083,7 @@ pub fn eval_indexed_wire<'o>(
     limits: Limits,
     inv: &mut impl Invoke,
 ) -> Result<&'o [u8], Code> {
-    check(ast, &limits)?;
+    let info = check(ast, &limits)?;
     validate_indexed_wire_value(vars, 0)?;
     let root = vars.root().map_err(|_| Code::Malformed)?;
     if !matches!(
@@ -620,14 +1092,14 @@ pub fn eval_indexed_wire<'o>(
     ) {
         return Err(Code::Malformed);
     }
-    let mut e = Engine {
-        vars: Container::IndexedWire(vars, 0),
-        arena: Arena::new(scratch),
+    let v = eval_inner(
+        ast,
+        info,
+        Container::IndexedWire(vars, 0),
+        scratch,
         limits,
-        left: limits.max_nodes,
         inv,
-    };
-    let v = e.eval(ast, 1)?;
+    )?;
     let mut w = Writer::new(out);
     write_val(&mut w, v);
     w.finish().ok_or(Code::Size)
@@ -644,7 +1116,7 @@ pub fn eval_flat<'o>(
     limits: Limits,
     inv: &mut impl Invoke,
 ) -> Result<&'o [u8], Code> {
-    check(ast, &limits)?;
+    let info = check(ast, &limits)?;
     validate_flat_value(vars, 0)?;
     let root = vars.root();
     if !matches!(
@@ -654,121 +1126,61 @@ pub fn eval_flat<'o>(
         return Err(Code::Malformed);
     }
     let (bw, wi) = root.val_pos();
-    let mut e = Engine {
-        vars: Container::Flat(vars, bw as u32, wi as u32),
-        arena: Arena::new(scratch),
+    let v = eval_inner(
+        ast,
+        info,
+        Container::Flat(vars, bw as u32, wi as u32),
+        scratch,
         limits,
-        left: limits.max_nodes,
         inv,
-    };
-    let v = e.eval(ast, 1)?;
+    )?;
     let mut w = Writer::new(out);
     write_val(&mut w, v);
     w.finish().ok_or(Code::Size)
 }
 
-fn walk(
-    ast: &[u8],
-    depth: u32,
-    limits: &Limits,
-    info: &mut NodeInfo,
-    policy: bool,
-) -> Result<(), Code> {
-    if depth > limits.max_depth || depth > 128 {
-        return Err(Code::Depth);
+#[inline(never)]
+fn walk_iterative(ast: &[u8], limits: &Limits, policy: bool) -> Result<NodeInfo, Code> {
+    #[derive(Clone, Copy)]
+    struct WalkFrame {
+        cur: u16,
+        end: u16,
+        rem: u16,
+        depth: u8,
+        is_map: bool,
     }
-    info.nodes = info.nodes.checked_add(1).ok_or(Code::Nodes)?;
-    if info.nodes > limits.max_nodes {
-        return Err(Code::Nodes);
-    }
-    info.max_depth = info.max_depth.max(depth);
-    let (k, p) = node(ast)?;
-    match k {
-        1 => {
-            constant(p)?;
-        }
-        2 => {
-            let f = fields(p)?;
-            uint(required(&f, 1)?)?;
-            if f[2].is_some() || f[3].is_some() {
-                return Err(Code::Malformed);
+    let mut info = NodeInfo {
+        nodes: 0,
+        max_depth: 0,
+    };
+    let mut stack = [WalkFrame {
+        cur: 0,
+        end: 0,
+        rem: 0,
+        depth: 0,
+        is_map: false,
+    }; 130];
+    let mut sp = 0usize;
+    let mut cur_node: Option<(&[u8], u32)> = Some((ast, 1));
+
+    loop {
+        let (node_slice, depth) = if let Some(n) = cur_node.take() {
+            n
+        } else {
+            if sp == 0 {
+                break;
             }
-        }
-        3 => {
-            let f = fields(p)?;
-            if f[3].is_some() {
-                return Err(Code::Malformed);
-            };
-            match one(required(&f, 2)?)? {
-                Item::Uint(_) | Item::Bytes(_) => {}
-                _ => return Err(Code::Malformed),
-            };
-            walk(required(&f, 1)?, depth + 1, limits, info, policy)?;
-        }
-        4 | 5 => {
-            let f = fields(p)?;
-            let (arr, target) = if k == 4 {
-                let id = uint(required(&f, 1)?)?;
-                if policy && id == 23 {
-                    return Err(Code::Unsupported);
-                }
-                let (n, mut r) = array(required(&f, 2)?)?;
-                if n.checked_add(usize::from(f[3].is_some())) != Some(arity(id)?) {
-                    return Err(Code::Malformed);
-                };
-                if id == 23 {
-                    if let Some(t) = f[3] {
-                        static_int(t)?;
-                        static_int(take(&mut r)?)?;
-                    } else {
-                        static_int(take(&mut r)?)?;
-                        static_int(take(&mut r)?)?;
-                    }
-                }
-                if id == 24 {
-                    let expr = if let Some(t) = f[3] {
-                        t
-                    } else {
-                        let (_, mut rr) = array(required(&f, 2)?)?;
-                        take(&mut rr)?
-                    };
-                    let (kind, payload) = node(expr)?;
-                    if kind != 3 && !(kind == 4 && uint(required(&fields(payload)?, 1)?)? == 18) {
-                        return Err(Code::Malformed);
-                    }
-                }
-                (required(&f, 2)?, f[3])
-            } else {
-                if f[2].is_some() || f[3].is_some() {
+            let frame = &mut stack[sp - 1];
+            if frame.rem == 0 {
+                if frame.cur != frame.end {
                     return Err(Code::Malformed);
                 }
-                (required(&f, 1)?, None)
-            };
-            if let Some(t) = target {
-                walk(t, depth + 1, limits, info, policy)?;
+                sp -= 1;
+                continue;
             }
-            let (n, mut r) = array(arr)?;
-            if k == 5 && n > 128 {
-                return Err(Code::Size);
-            }
-            for _ in 0..n {
-                walk(take(&mut r)?, depth + 1, limits, info, policy)?;
-            }
-            if !r.rest().is_empty() {
-                return Err(Code::Malformed);
-            }
-        }
-        6 => {
-            let f = fields(p)?;
-            if f[2].is_some() || f[3].is_some() {
-                return Err(Code::Malformed);
-            }
-            let (n, mut r) = array(required(&f, 1)?)?;
-            if n > 128 {
-                return Err(Code::Size);
-            }
-            let entries = r;
-            for i in 0..n {
+            frame.rem -= 1;
+            let mut r = fval::compat::Reader::new(&ast[frame.cur as usize..frame.end as usize]);
+            let child = if frame.is_map {
                 let (count, mut pair) = array(take(&mut r)?)?;
                 if count != 2 {
                     return Err(Code::Malformed);
@@ -780,37 +1192,143 @@ fn walk(
                     }
                     _ => return Err(Code::Malformed),
                 }
-                let mut prior = entries;
-                for _ in 0..i {
-                    let (_, mut p) = array(take(&mut prior)?)?;
-                    if val_eq(key, take(&mut p)?, 0)? {
-                        return Err(Code::Malformed);
-                    }
-                }
-                walk(take(&mut pair)?, depth + 1, limits, info, policy)?;
+                let val_expr = take(&mut pair)?;
                 if !pair.rest().is_empty() {
                     return Err(Code::Malformed);
                 }
-            }
-            if !r.rest().is_empty() {
-                return Err(Code::Malformed);
-            }
+                val_expr
+            } else {
+                take(&mut r)?
+            };
+            frame.cur = frame.end - r.rest().len() as u16;
+            (child, frame.depth as u32)
+        };
+
+        if depth > limits.max_depth || depth > 128 {
+            return Err(Code::Depth);
         }
-        _ => return Err(Code::Malformed),
+        info.nodes = info.nodes.checked_add(1).ok_or(Code::Nodes)?;
+        if info.nodes > limits.max_nodes {
+            return Err(Code::Nodes);
+        }
+        info.max_depth = info.max_depth.max(depth);
+        let (k, p) = node(node_slice)?;
+        match k {
+            1 => {
+                constant(p)?;
+            }
+            2 => {
+                let f = fields(p)?;
+                uint(required(&f, 1)?)?;
+                if f[2].is_some() || f[3].is_some() {
+                    return Err(Code::Malformed);
+                }
+            }
+            3 => {
+                let f = fields(p)?;
+                if f[3].is_some() {
+                    return Err(Code::Malformed);
+                }
+                match one(required(&f, 2)?)? {
+                    Item::Uint(_) | Item::Bytes(_) => {}
+                    _ => return Err(Code::Malformed),
+                }
+                cur_node = Some((required(&f, 1)?, depth + 1));
+            }
+            4 | 5 => {
+                let f = fields(p)?;
+                let (arr, target) = if k == 4 {
+                    let id = uint(required(&f, 1)?)?;
+                    if policy && id == 23 {
+                        return Err(Code::Unsupported);
+                    }
+                    let (n, mut r) = array(required(&f, 2)?)?;
+                    if n.checked_add(usize::from(f[3].is_some())) != Some(arity(id)?) {
+                        return Err(Code::Malformed);
+                    }
+                    if id == 23 {
+                        if let Some(t) = f[3] {
+                            static_int(t)?;
+                            static_int(take(&mut r)?)?;
+                        } else {
+                            static_int(take(&mut r)?)?;
+                            static_int(take(&mut r)?)?;
+                        }
+                    }
+                    if id == 24 {
+                        let expr = if let Some(t) = f[3] {
+                            t
+                        } else {
+                            let (_, mut rr) = array(required(&f, 2)?)?;
+                            take(&mut rr)?
+                        };
+                        let (kind, payload) = node(expr)?;
+                        if kind != 3 && !(kind == 4 && uint(required(&fields(payload)?, 1)?)? == 18)
+                        {
+                            return Err(Code::Malformed);
+                        }
+                    }
+                    (required(&f, 2)?, f[3])
+                } else {
+                    if f[2].is_some() || f[3].is_some() {
+                        return Err(Code::Malformed);
+                    }
+                    (required(&f, 1)?, None)
+                };
+                let (n, body) = array(arr)?;
+                if k == 5 && n > 128 {
+                    return Err(Code::Size);
+                }
+                if n > 0 {
+                    let (bs, be) = ast_span(ast, body.rest())?;
+                    let slot = stack.get_mut(sp).ok_or(Code::Depth)?;
+                    *slot = WalkFrame {
+                        cur: bs,
+                        end: be,
+                        rem: n as u16,
+                        depth: (depth + 1) as u8,
+                        is_map: false,
+                    };
+                    sp += 1;
+                }
+                if let Some(t) = target {
+                    cur_node = Some((t, depth + 1));
+                }
+            }
+            6 => {
+                let f = fields(p)?;
+                if f[2].is_some() || f[3].is_some() {
+                    return Err(Code::Malformed);
+                }
+                let (n, body) = array(required(&f, 1)?)?;
+                if n > 128 {
+                    return Err(Code::Size);
+                }
+                if n > 0 {
+                    let (bs, be) = ast_span(ast, body.rest())?;
+                    let slot = stack.get_mut(sp).ok_or(Code::Depth)?;
+                    *slot = WalkFrame {
+                        cur: bs,
+                        end: be,
+                        rem: n as u16,
+                        depth: (depth + 1) as u8,
+                        is_map: true,
+                    };
+                    sp += 1;
+                }
+            }
+            _ => return Err(Code::Malformed),
+        }
     }
-    Ok(())
+    Ok(info)
 }
+
 /// Validate an expression and report its size and nesting depth.
 pub fn check(ast: &[u8], limits: &Limits) -> Result<NodeInfo, Code> {
     if ast.len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
     }
-    let mut info = NodeInfo {
-        nodes: 0,
-        max_depth: 0,
-    };
-    walk(ast, 1, limits, &mut info, false)?;
-    Ok(info)
+    walk_iterative(ast, limits, false)
 }
 
 /// Validate a pure policy, rejecting invocation in every branch.
@@ -818,12 +1336,7 @@ pub fn check_policy(ast: &[u8], limits: &Limits) -> Result<NodeInfo, Code> {
     if ast.len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
     }
-    let mut info = NodeInfo {
-        nodes: 0,
-        max_depth: 0,
-    };
-    walk(ast, 1, limits, &mut info, true)?;
-    Ok(info)
+    walk_iterative(ast, limits, true)
 }
 
 /// Evaluate a validated, invocation-free policy; non-boolean results fail closed.
@@ -833,7 +1346,7 @@ pub fn eval_policy(
     scratch: &mut [u8],
     limits: Limits,
 ) -> Result<bool, Code> {
-    check_policy(ast, &limits)?;
+    let info = check_policy(ast, &limits)?;
     if vars.len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
     }
@@ -842,14 +1355,14 @@ pub fn eval_policy(
     }
     validate_value(vars, 0)?;
     let mut inv = NoInvoke;
-    let mut e = Engine {
-        vars: Container::Wire(vars),
-        arena: Arena::new(scratch),
+    boolean(eval_inner(
+        ast,
+        info,
+        Container::Wire(vars),
+        scratch,
         limits,
-        left: limits.max_nodes,
-        inv: &mut inv,
-    };
-    boolean(e.eval(ast, 1)?)
+        &mut inv,
+    )?)
 }
 
 /// Evaluate a validated, invocation-free policy against an [`fval::wire_index::IndexedWire`];
@@ -860,7 +1373,7 @@ pub fn eval_policy_indexed_wire(
     scratch: &mut [u8],
     limits: Limits,
 ) -> Result<bool, Code> {
-    check_policy(ast, &limits)?;
+    let info = check_policy(ast, &limits)?;
     validate_indexed_wire_value(vars, 0)?;
     let root = vars.root().map_err(|_| Code::Malformed)?;
     if !matches!(
@@ -870,14 +1383,14 @@ pub fn eval_policy_indexed_wire(
         return Err(Code::Malformed);
     }
     let mut inv = NoInvoke;
-    let mut e = Engine {
-        vars: Container::IndexedWire(vars, 0),
-        arena: Arena::new(scratch),
+    boolean(eval_inner(
+        ast,
+        info,
+        Container::IndexedWire(vars, 0),
+        scratch,
         limits,
-        left: limits.max_nodes,
-        inv: &mut inv,
-    };
-    boolean(e.eval(ast, 1)?)
+        &mut inv,
+    )?)
 }
 
 /// Evaluate a validated, invocation-free policy against an aligned Part 2 [`fval::flat::Flat`]
@@ -888,7 +1401,7 @@ pub fn eval_policy_flat(
     scratch: &mut [u8],
     limits: Limits,
 ) -> Result<bool, Code> {
-    check_policy(ast, &limits)?;
+    let info = check_policy(ast, &limits)?;
     validate_flat_value(vars, 0)?;
     let root = vars.root();
     if !matches!(
@@ -899,14 +1412,14 @@ pub fn eval_policy_flat(
     }
     let (bw, wi) = root.val_pos();
     let mut inv = NoInvoke;
-    let mut e = Engine {
-        vars: Container::Flat(vars, bw as u32, wi as u32),
-        arena: Arena::new(scratch),
+    boolean(eval_inner(
+        ast,
+        info,
+        Container::Flat(vars, bw as u32, wi as u32),
+        scratch,
         limits,
-        left: limits.max_nodes,
-        inv: &mut inv,
-    };
-    boolean(e.eval(ast, 1)?)
+        &mut inv,
+    )?)
 }
 
 #[cfg(test)]
@@ -1217,6 +1730,7 @@ mod tests {
     }
     #[test]
     fn stack_budget_subprocess() {
+        assert!(size_of::<EvalEntry<'_>>() <= 48);
         if cfg!(debug_assertions) {
             return;
         }
@@ -1231,25 +1745,97 @@ mod tests {
             return;
         }
         std::thread::Builder::new()
-            .stack_size(32 * 1024)
+            .stack_size(16 * 1024)
             .spawn(|| {
-                let mut unary = lit(1);
-                for _ in 0..12 {
-                    unary = call(13, &[unary]);
+                let mut scratch = vec![0u8; 16 * 1024];
+                let mut out = vec![0u8; 4096];
+
+                let mut deep_unary = lit(1);
+                for _ in 0..31 {
+                    deep_unary = call(13, &[deep_unary]);
                 }
-                let mut nested = lit(1);
-                for _ in 0..12 {
-                    nested = list(&[nested]);
+                assert_eq!(
+                    eval(
+                        &deep_unary,
+                        &[0xf4, 0xff],
+                        &mut scratch,
+                        &mut out,
+                        Limits::default(),
+                        &mut NoInvoke
+                    )
+                    .unwrap(),
+                    integer(-1)
+                );
+
+                let mut deep_nested = lit(1);
+                for _ in 0..31 {
+                    deep_nested = list(&[deep_nested]);
                 }
-                assert!(ev(&unary).is_ok());
-                assert!(ev(&nested).is_ok());
+                assert!(eval(
+                    &deep_nested,
+                    &[0xf4, 0xff],
+                    &mut scratch,
+                    &mut out,
+                    Limits::default(),
+                    &mut NoInvoke
+                )
+                .is_ok());
+
+                // Depth 64 unary also fits comfortably inside a 16 KiB stack in release.
+                let mut deep64 = lit(1);
+                for _ in 0..63 {
+                    deep64 = call(13, &[deep64]);
+                }
+                let lim64 = Limits {
+                    max_depth: 64,
+                    max_nodes: 512,
+                };
+                assert_eq!(
+                    eval(
+                        &deep64,
+                        &[0xf4, 0xff],
+                        &mut scratch,
+                        &mut out,
+                        lim64,
+                        &mut NoInvoke
+                    )
+                    .unwrap(),
+                    integer(-1)
+                );
+
+                // Depth 31 nested map structural equality runs iterative eq without stack overflow.
+                let mut m = vec![7];
+                for _ in 0..30 {
+                    let mut wrap = vec![fval::wire::op::MAP, 1];
+                    wrap.extend_from_slice(&m);
+                    wrap.push(fval::wire::op::BREAK);
+                    m = wrap;
+                }
+                let mut vars = vec![fval::wire::op::TAGGED, 1];
+                vars.extend_from_slice(&m);
+                vars.push(2);
+                vars.extend_from_slice(&m);
+                vars.push(fval::wire::op::BREAK);
+                let eq_ast = call(5, &[ident(1), ident(2)]);
+                assert_eq!(
+                    eval(
+                        &eq_ast,
+                        &vars,
+                        &mut scratch,
+                        &mut out,
+                        Limits::default(),
+                        &mut NoInvoke
+                    )
+                    .unwrap(),
+                    truth(true)
+                );
             })
             .unwrap()
             .join()
             .unwrap();
     }
     #[test]
-    fn constructed_duplicate_keys_rejected() {
+    fn constructed_duplicate_keys_last_wins() {
         let ast = enc(|w| {
             w.begin_tagged()
                 .uint(6)
@@ -1268,8 +1854,27 @@ mod tests {
                 .end()
                 .end();
         });
-        assert_eq!(check(&ast, &Limits::default()), Err(Code::Malformed));
-        assert_eq!(ev(&ast), Err(Code::Malformed));
+        assert!(check(&ast, &Limits::default()).is_ok());
+        assert_eq!(
+            ev(&call(18, &[ast.clone(), txt("x")])),
+            Ok(integer(2))
+        );
+        assert_eq!(ev(&call(19, &[ast.clone()])), Ok(integer(1)));
+        let expected = enc(|w| {
+            w.begin_tagged()
+                .uint(6)
+                .begin_tagged()
+                .uint(1)
+                .begin_list()
+                .begin_list()
+                .text("x")
+                .raw(&lit(2))
+                .end()
+                .end()
+                .end()
+                .end();
+        });
+        assert_eq!(ev(&call(5, &[ast, expected])), Ok(truth(true)));
     }
     struct CountingInvoke(usize);
     impl Invoke for CountingInvoke {
@@ -1302,18 +1907,15 @@ mod tests {
     #[test]
     fn preflight_and_fatal_errors_do_not_invoke() {
         let effect = call(23, &[lit(4), lit(5), ident(1)]);
-        let duplicate = enc(|w| {
+        let bad_map_key = enc(|w| {
             w.begin_tagged()
                 .uint(6)
                 .begin_tagged()
                 .uint(1)
                 .begin_list()
                 .begin_list()
-                .text("x")
-                .raw(&effect)
-                .end()
                 .begin_list()
-                .bytes(b"x")
+                .end()
                 .raw(&effect)
                 .end()
                 .end()
@@ -1324,7 +1926,7 @@ mod tests {
         let mut s = [0; 1024];
         let mut o = [0; 64];
         let mut inv = CountingInvoke(0);
-        for ast in [&duplicate, &malformed] {
+        for ast in [&bad_map_key, &malformed] {
             assert_eq!(
                 eval(
                     ast,
@@ -1421,7 +2023,7 @@ mod tests {
             ),
             Err(Code::Size)
         );
-        let mut big_s = vec![0; 4 * (MAX_INPUT_BYTES + 1)];
+        let mut big_s = vec![0; 4 * (MAX_INPUT_BYTES + 1) + 512];
         assert_eq!(
             eval(
                 &call(23, &[lit(4), lit(5), ident(1)]),
@@ -1620,7 +2222,7 @@ mod tests {
         );
     }
     #[test]
-    fn duplicate_maps_are_rejected_in_both_directions_and_nested() {
+    fn duplicate_maps_use_last_wins_in_both_directions_and_nested() {
         let vars = enc(|w| {
             w.begin_tagged()
                 .uint(1)
@@ -1628,7 +2230,7 @@ mod tests {
                 .text("a")
                 .uint(1)
                 .text("a")
-                .uint(1)
+                .uint(2)
                 .end()
                 .uint(2)
                 .begin_map()
@@ -1637,11 +2239,30 @@ mod tests {
                 .text("b")
                 .uint(2)
                 .end()
+                .uint(3)
+                .begin_map()
+                .text("a")
+                .uint(2)
+                .end()
+                .uint(4)
+                .begin_map()
+                .text("a")
+                .uint(1)
+                .end()
                 .end();
         });
         for args in [[ident(1), ident(2)], [ident(2), ident(1)]] {
-            assert_eq!(run(&call(5, &args), &vars), Err(Code::Malformed));
+            assert_eq!(run(&call(5, &args), &vars), Ok(truth(false)));
         }
+        assert_eq!(run(&call(5, &[ident(1), ident(3)]), &vars), Ok(truth(true)));
+        assert_eq!(run(&call(5, &[ident(3), ident(1)]), &vars), Ok(truth(true)));
+        assert_eq!(run(&call(5, &[ident(1), ident(4)]), &vars), Ok(truth(false)));
+        assert_eq!(run(&call(19, &[ident(1)]), &vars), Ok(integer(1)));
+        assert_eq!(
+            run(&call(18, &[ident(1), txt("a")]), &vars),
+            Ok(integer(2))
+        );
+
         let nested = enc(|w| {
             w.begin_tagged()
                 .uint(1)
@@ -1655,7 +2276,13 @@ mod tests {
                 .end()
                 .end();
         });
-        assert_eq!(run(&lit(1), &nested), Err(Code::Malformed));
+        assert_eq!(
+            run(
+                &select(call(18, &[ident(1), lit(0)]), &[0x81, b'a']),
+                &nested
+            ),
+            Ok(integer(2))
+        );
     }
     struct DuplicateInvoke;
     impl Invoke for DuplicateInvoke {
@@ -1673,8 +2300,9 @@ mod tests {
         }
     }
     #[test]
-    fn invocation_rejects_nested_duplicate_map() {
-        let ast = call(23, &[lit(4), lit(5), ident(1)]);
+    fn invocation_nested_duplicate_map_uses_last_wins() {
+        let inv_expr = call(23, &[lit(4), lit(5), ident(1)]);
+        let ast = call(18, &[call(18, &[inv_expr, lit(0)]), lit(1)]);
         let mut s = [0; 1024];
         let mut o = [0; 50];
         assert_eq!(
@@ -1686,7 +2314,7 @@ mod tests {
                 Limits::default(),
                 &mut DuplicateInvoke
             ),
-            Err(Code::Malformed)
+            Ok(&[2][..])
         );
     }
     #[test]

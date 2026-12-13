@@ -1,0 +1,17 @@
+[package]
+name = "frpc"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Mesh-neutral zero-copy RPC envelopes, component descriptors, packet pools, and link/stream contracts built on fval"
+
+[features]
+default = []
+alloc = ["fval/alloc"]
+std = ["alloc", "fval/std"]
+serde = ["alloc", "dep:serde"]
+
+[dependencies]
+fval = { path = "../fval", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }

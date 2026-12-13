@@ -2,27 +2,30 @@
 
 For compiler interoperability only; this experimental format is not a stability promise. Applications should treat compiled artifacts as opaque. See the [component RPC contract](ABI.md).
 
-## Values and expression CBOR
+## Values and expression `fval` wire format
 
-The contract is the decoded CBOR values and structural fields, not a unique
-byte encoding of integer heads: both minimal 16-bit and valid 32-bit heads
-are accepted for values 256 through 65535. Booleans and null use `f4`, `f5`,
-and `f6` respectively; undefined, indefinite-length items, floats, and tags
-are not supported.
+Values and expressions use the canonical **Part 1 (`fval2`) framed wire format**
+(`SPEC.md §1`), with minimal integer widths (`0x00..=0x7F` inline uint, `0xD0..=0xDF`
+inline negative, `0xE0..=0xE7` multi-byte integers), `0x80..=0xCF`/`0xE8..=0xEA` byte
+slices, `0xF0` `NONE` (`null`), `0xF9`/`0xFA` booleans (`false`/`true`), `0xF1 ... 0xFF`
+lists, `0xF3 ... 0xFF` maps, and `0xF4 ... 0xFF` tagged containers. Floats (`0xF7`/`0xF8`),
+sets (`0xF2`), packed `VEC` (`0xF5`), chunked bytes (`0xEB`), `EOM` (`0xFE`), and reserved
+opcodes are rejected in CEL expressions and evaluation data.
 
-Expressions are definite-length one-entry maps keyed by kind: 1 constant,
-2 identifier, 3 selection, 4 call, 5 list, 6 struct. Comprehension (7) is
-unsupported. Payloads are:
+Expressions are `TAGGED` (`0xF4`) or `MAP` (`0xF3`) containers holding a single entry keyed
+by node kind: `1` constant, `2` identifier, `3` selection, `4` call, `5` list, `6` struct.
+Comprehension (`7`) is unsupported. Payloads are:
 
 * Constant: `{k: value}`, where k=1 signed i32, 2 unsigned fitting i32,
-  3 boolean, 5 text, 6 bytes, 7 CBOR null (`f6`); double (4) is unsupported.
-* Identifier: `{1: unsignedTag}`. Contexts are CBOR maps with unique unsigned
-  tags; a host schema maps source names to tags.
+  3 boolean, 5 text, 6 bytes, 7 `NONE` (`0xF0` null); double (`4`) is unsupported.
+* Identifier: `{1: unsignedTag}`. Contexts are `TAGGED` (`0xF4`) or `MAP` (`0xF3`)
+  containers with unsigned integer tags (last-wins on repeats); a host schema
+  maps source names to tags.
 * Selection: `{1: operand, 2: unsignedTagOrText}`.
 * Call: `{1: functionId, 2: [arguments], 3: optionalTarget}`.
 * List: `{1: [expressions]}`. Struct: `{1: [[staticKey, expression], ...]}`;
-  static keys are text, bytes, or i32 integers, and text and bytes with the
-  same content count as duplicates.
+  static keys are text, bytes, or i32 integers, and repeated keys follow
+  last-wins semantics (text and bytes with identical bytes share the same key).
 
 Function IDs: 1 `||`, 2 `&&`, 3 `!`, 4 `?:`, 5 `==`, 6 `!=`, 7 `<`,
 8 `<=`, 9 `>`, 10 `>=`, 11 `in`, 12 `+`, 13 unary `-`, 14 binary `-`,
@@ -39,12 +42,13 @@ including inside containers. `size(text)` counts Unicode scalar values and
 extension, `in` on text or bytes performs substring matching. Null equals null, but other null
 operations are type errors. CBOR undefined (`f7`) is not null and is rejected.
 
-Values have unique scalar map keys (integer, boolean, null, text or bytes),
-at most 128 entries per map, and nesting at most 32 levels; lists in expression
-literals have at most 128 elements. Each AST, variables value and callback
-value is capped at 16 KiB. Evaluation/check depth has a hard ceiling of 128;
-default expression limits are depth 32 and 512 nodes. Embedders can impose
-smaller limits. Resource limits do not yet meter all comparison and scan work.
+Values have scalar map keys (integer, boolean, text or bytes; duplicate keys use
+last-wins), at most 128 entries per map, and nesting at most 32 levels; lists
+in expression literals have at most 128 elements. Each AST, variables value and
+callback value is capped at 16 KiB. Validation and evaluation run iteratively
+within fixed depth bounds (hard ceiling 128; default limits depth 32, 512 nodes).
+Embedders can impose smaller limits. Resource limits do not yet meter all
+comparison and scan work.
 
 `Code` maps Ok to 0, Unsupported -1001, Depth -1002, Nodes -1003,
 Malformed -1004, Type -1005, NotFound -1006, Arith -1007 and Size -1008.

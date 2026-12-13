@@ -256,25 +256,26 @@ pub fn get(data: &[u8], tag: u32) -> Result<Option<Reader<'_>>> {
             }
         }
         Token::BeginMap => {
+            let mut last_pos: Option<usize> = None;
             while !dec.at_container_end() {
-                let k = dec.next()?;
-                if matches!(
-                    k,
-                    Token::BeginList
-                        | Token::BeginSet
-                        | Token::BeginMap
-                        | Token::BeginTagged
-                        | Token::Vec { .. }
-                ) {
-                    return Err(Error::InvalidKey);
-                }
-                if k == Token::Uint(u64::from(tag)) {
-                    if dec.peek_byte() == Some(crate::wire::op::NONE) {
-                        return Ok(None);
+                match dec.next()? {
+                    Token::Uint(u) if u == u64::from(tag) => {
+                        last_pos = Some(dec.position());
                     }
-                    return Ok(Some(Reader { dec }));
+                    Token::Uint(_) | Token::Neg(_) | Token::Bytes(_) | Token::Bool(_) => {}
+                    Token::BeginChunkedBytes => {
+                        while dec.next_chunk()?.is_some() {}
+                    }
+                    _ => return Err(Error::InvalidKey),
                 }
                 dec.skip()?;
+            }
+            if let Some(pos) = last_pos {
+                dec.set_position(pos);
+                if dec.peek_byte() == Some(crate::wire::op::NONE) {
+                    return Ok(None);
+                }
+                return Ok(Some(Reader { dec }));
             }
             Ok(None)
         }

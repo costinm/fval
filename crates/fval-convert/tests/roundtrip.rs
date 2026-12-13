@@ -1,11 +1,21 @@
 //! 2-way cross-format round-trip tests through Part 2 (`fval::flat`) hub:
 //! JSON <-> flat <-> Protobuf <-> flat <-> CBOR <-> flat <-> wire, plus Serde.
 
-use fval::flat::{Flat, Kind, from_wire_value};
+use fval::flat::{Flat, from_wire_value};
+#[cfg(feature = "json")]
+use fval::flat::Kind;
 use fval::schema::{EnumVal, FieldDef, FieldFlags, FieldMeta, FieldType, Schema, TypeDef, TypeKind};
 use fval::wire::Encoder;
-use fval_convert::{cbor, json, proto, serde_bridge};
+#[cfg(feature = "cbor")]
+use fval_convert::cbor;
+#[cfg(feature = "json")]
+use fval_convert::json;
+use fval_convert::proto;
+#[cfg(feature = "serde")]
+use fval_convert::serde_bridge;
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "json")]
 use serde_json::json as j;
 
 fn sample_schema() -> Schema {
@@ -192,6 +202,28 @@ fn sample_schema() -> Schema {
 }
 
 #[test]
+fn proto_wire_roundtrip_without_optional_codecs() {
+    let schema = sample_schema();
+    let mut enc = Encoder::to_vec();
+    enc.tagged(|t| {
+        t.field_bool(1, true)?;
+        t.field_i64(2, -68)?;
+        t.field_bytes(6, b"esp32c6")?;
+        Ok(())
+    })
+    .unwrap();
+    let flat_bytes = from_wire_value(&enc.finish_vec()).unwrap();
+    let pb = proto::to_proto(&schema, 0, &flat_bytes).unwrap();
+    let rt = proto::from_proto(&schema, 0, &pb).unwrap();
+    let fl = Flat::from_bytes(&rt).unwrap();
+    fl.validate_all().unwrap();
+    assert_eq!(fl.root().tag(1).unwrap().unwrap().as_bool().unwrap(), true);
+    assert_eq!(fl.root().tag(2).unwrap().unwrap().as_i64().unwrap(), -68);
+    assert_eq!(fl.root().tag(6).unwrap().unwrap().as_bytes().unwrap(), b"esp32c6");
+}
+
+#[cfg(feature = "json")]
+#[test]
 fn full_four_way_schema_roundtrip() {
     let schema = sample_schema();
     let input_json = j!({
@@ -252,27 +284,34 @@ fn full_four_way_schema_roundtrip() {
     assert_eq!(json_after_pb["crc"], 0xDEADBEEFu32);
 
     // 4. flat -> RFC 8949 CBOR -> flat -> JSON
-    let cb = cbor::to_cbor_with_schema(&schema, 0, &flat_from_json).unwrap();
-    let mut flat_from_cbor = cbor::from_cbor_with_schema(&schema, 0, &cb).unwrap();
-    fval::flat::sort_in_place(&mut flat_from_cbor).unwrap();
-    let json_after_cbor = json::to_json_with_schema(&schema, 0, &flat_from_cbor).unwrap();
-    assert_eq!(json_after_cbor, json_after_pb);
+    #[cfg(feature = "cbor")]
+    {
+        let cb = cbor::to_cbor_with_schema(&schema, 0, &flat_from_json).unwrap();
+        let mut flat_from_cbor = cbor::from_cbor_with_schema(&schema, 0, &cb).unwrap();
+        fval::flat::sort_in_place(&mut flat_from_cbor).unwrap();
+        let json_after_cbor = json::to_json_with_schema(&schema, 0, &flat_from_cbor).unwrap();
+        assert_eq!(json_after_cbor, json_after_pb);
+    }
 }
 
+#[cfg(all(feature = "json", feature = "serde"))]
 #[test]
 fn untyped_json_cbor_and_serde_roundtrips() {
     // Untyped JSON -> flat -> CBOR -> flat -> JSON
-    let v = j!({"a": 1, "b": -42, "c": [true, "hi", null, 3.5]});
-    let fl = json::from_json(&v).unwrap();
-    let cb = cbor::to_cbor(Flat::from_bytes(&fl).unwrap().root()).unwrap();
-    let fl2 = cbor::from_cbor(&cb).unwrap();
-    let v2 = json::to_json(Flat::from_bytes(&fl2).unwrap().root()).unwrap();
-    assert_eq!(v2["a"], 1);
-    assert_eq!(v2["b"], -42);
-    assert_eq!(v2["c"][0], true); // untyped bool preserved losslessly!
-    assert_eq!(v2["c"][1], "hi");
-    assert_eq!(v2["c"][2], j!(null));
-    assert_eq!(v2["c"][3], 3.5);
+    #[cfg(feature = "cbor")]
+    {
+        let v = j!({"a": 1, "b": -42, "c": [true, "hi", null, 3.5]});
+        let fl = json::from_json(&v).unwrap();
+        let cb = cbor::to_cbor(Flat::from_bytes(&fl).unwrap().root()).unwrap();
+        let fl2 = cbor::from_cbor(&cb).unwrap();
+        let v2 = json::to_json(Flat::from_bytes(&fl2).unwrap().root()).unwrap();
+        assert_eq!(v2["a"], 1);
+        assert_eq!(v2["b"], -42);
+        assert_eq!(v2["c"][0], true); // untyped bool preserved losslessly!
+        assert_eq!(v2["c"][1], "hi");
+        assert_eq!(v2["c"][2], j!(null));
+        assert_eq!(v2["c"][3], 3.5);
+    }
 
     // Direct Serde round-trip
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -308,6 +347,7 @@ fn untyped_json_cbor_and_serde_roundtrips() {
     assert_eq!(decoded2, cfg);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn edge_cases_int_maps_repeated_msgs_num_enum_and_errors() {
     let schema = Schema {
@@ -429,14 +469,582 @@ fn edge_cases_int_maps_repeated_msgs_num_enum_and_errors() {
     assert_eq!(json::to_json_with_schema(&schema, 0, &fl_pb).unwrap(), j_out);
 
     // CBOR round-trip
-    let cb = cbor::to_cbor_with_schema(&schema, 0, &fl).unwrap();
-    let fl_cb = cbor::from_cbor_with_schema(&schema, 0, &cb).unwrap();
-    assert_eq!(json::to_json_with_schema(&schema, 0, &fl_cb).unwrap(), j_out);
+    #[cfg(feature = "cbor")]
+    {
+        let cb = cbor::to_cbor_with_schema(&schema, 0, &fl).unwrap();
+        let fl_cb = cbor::from_cbor_with_schema(&schema, 0, &cb).unwrap();
+        assert_eq!(json::to_json_with_schema(&schema, 0, &fl_cb).unwrap(), j_out);
+    }
 
     // Malformed inputs fail cleanly without panicking
     assert!(proto::from_proto(&schema, 0, &[0x00]).is_err()); // tag 0
     assert!(proto::from_proto(&schema, 0, &[0x08]).is_err()); // truncated varint
-    assert!(cbor::from_cbor(&[0x1A, 0x00]).is_err()); // truncated uint32
-    assert!(cbor::from_cbor(&[0x01, 0x02]).is_err()); // trailing bytes
+    #[cfg(feature = "cbor")]
+    {
+        assert!(cbor::from_cbor(&[0x1A, 0x00]).is_err()); // truncated uint32
+        assert!(cbor::from_cbor(&[0x01, 0x02]).is_err()); // trailing bytes
+    }
     assert!(json::from_json_with_schema(&schema, 0, &j!({"by_id": {"abc": "x"}})).is_err());
+}
+
+#[test]
+fn depth_limit_enforced_across_converters() {
+    use fval::flat::Builder;
+
+    // 64 nested LISTs + leaf u64 at depth 64 -> passes Builder/validate_all (depth < 64 containers),
+    // but traverses to depth 64 when converting to JSON / Serde.
+    let mut b = Builder::new_vec();
+    for _ in 0..fval::DEFAULT_MAX_DEPTH {
+        b.begin_list().unwrap();
+    }
+    b.u64(42).unwrap();
+    for _ in 0..fval::DEFAULT_MAX_DEPTH {
+        b.end().unwrap();
+    }
+    let deep_list = b.finish_vec().unwrap();
+    let deep_flat = Flat::from_bytes(&deep_list).unwrap();
+    deep_flat.validate_all().unwrap();
+
+    #[cfg(feature = "json")]
+    assert!(json::to_json(deep_flat.root()).is_err());
+
+    #[cfg(feature = "serde")]
+    {
+        struct DepthSeq;
+        impl<'de> serde::de::Visitor<'de> for DepthSeq {
+            type Value = DepthSeq;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("nested seq")
+            }
+            fn visit_u64<E>(self, _v: u64) -> Result<DepthSeq, E> {
+                Ok(DepthSeq)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<DepthSeq, A::Error> {
+                while seq.next_element_seed(DepthSeed)?.is_some() {}
+                Ok(DepthSeq)
+            }
+        }
+        struct DepthSeed;
+        impl<'de> serde::de::DeserializeSeed<'de> for DepthSeed {
+            type Value = DepthSeq;
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<DepthSeq, D::Error> {
+                d.deserialize_any(DepthSeq)
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for DepthSeq {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<DepthSeq, D::Error> {
+                d.deserialize_any(DepthSeq)
+            }
+        }
+        assert!(serde_bridge::from_flat::<DepthSeq>(&deep_list).is_err());
+    }
+
+    // Self-recursive schema: Node { 1: Node child, 2: uint64 leaf }
+    let node_schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![TypeDef {
+            name: "Node".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![
+                FieldDef {
+                    tag: 1,
+                    name: "child".into(),
+                    ftype: FieldType::Tagged,
+                    flags: FieldFlags::NONE,
+                    target: Some(0),
+                    defval: None,
+                    meta: None,
+                },
+                FieldDef {
+                    tag: 2,
+                    name: "leaf".into(),
+                    ftype: FieldType::Uint,
+                    flags: FieldFlags(FieldFlags::BIT64),
+                    target: None,
+                    defval: None,
+                    meta: None,
+                },
+            ],
+            values: vec![],
+            oneofs: vec![],
+        }],
+    };
+    #[cfg(feature = "json")]
+    {
+        let mut tb = Builder::new_vec();
+        for i in 0..fval::DEFAULT_MAX_DEPTH {
+            tb.begin_tagged().unwrap();
+            if i + 1 < fval::DEFAULT_MAX_DEPTH {
+                tb.u64(1).unwrap();
+            }
+        }
+        tb.u64(2).unwrap();
+        tb.u64(7).unwrap();
+        for _ in 0..fval::DEFAULT_MAX_DEPTH {
+            tb.end().unwrap();
+        }
+        let deep_tagged = tb.finish_vec().unwrap();
+        assert!(json::to_json_with_schema(&node_schema, 0, &deep_tagged).is_err());
+    }
+
+    // 65 nested Node proto messages trigger DepthLimit in proto::from_proto.
+    let mut pb_deep = vec![0x10, 0x07];
+    for _ in 0..fval::DEFAULT_MAX_DEPTH {
+        let mut outer = vec![0x0a];
+        let mut len = pb_deep.len();
+        while len >= 0x80 {
+            outer.push(((len as u8) & 0x7F) | 0x80);
+            len >>= 7;
+        }
+        outer.push(len as u8);
+        outer.extend_from_slice(&pb_deep);
+        pb_deep = outer;
+    }
+    assert!(proto::from_proto(&node_schema, 0, &pb_deep).is_err());
+
+    // 65-level nested TAGGED Flat hits DepthLimit in proto::to_proto as well.
+    let mut w = vec![2u32, 7];
+    for _ in 0..fval::DEFAULT_MAX_DEPTH {
+        w.push(1);
+        w.push(0xCC00_0000 | (2 << 12) | 1);
+    }
+    w.push(0xCC00_0001);
+    let deep_flat65: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    assert!(proto::to_proto(&node_schema, 0, &deep_flat65).is_err());
+}
+
+#[test]
+fn proto_bounds_key_bit64_dedup_json_dup_and_cbor_types() {
+    use fval::flat::Builder;
+
+    let schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![TypeDef {
+            name: "CompatCheck".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![
+                FieldDef {
+                    tag: 1,
+                    name: "i32_v".into(),
+                    ftype: FieldType::Int,
+                    flags: FieldFlags::NONE,
+                    target: None,
+                    defval: None,
+                    meta: None,
+                },
+                FieldDef {
+                    tag: 2,
+                    name: "s32_v".into(),
+                    ftype: FieldType::Sint,
+                    flags: FieldFlags::NONE,
+                    target: None,
+                    defval: None,
+                    meta: None,
+                },
+                FieldDef {
+                    tag: 3,
+                    name: "s64_map".into(),
+                    ftype: FieldType::String,
+                    flags: FieldFlags::NONE
+                        .with_map_key(FieldType::Sint)
+                        .with(FieldFlags::KEY_BIT64),
+                    target: None,
+                    defval: None,
+                    meta: None,
+                },
+                FieldDef {
+                    tag: 4,
+                    name: "str_map".into(),
+                    ftype: FieldType::String,
+                    flags: FieldFlags::NONE.with_map_key(FieldType::String),
+                    target: None,
+                    defval: None,
+                    meta: None,
+                },
+            ],
+            values: vec![],
+            oneofs: vec![],
+        }],
+    };
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    // int32 = 2^40 rejected on decode
+    let mut pb_oob_i32 = vec![0x08];
+    push_varint(&mut pb_oob_i32, 1u64 << 40);
+    assert!(proto::from_proto(&schema, 0, &pb_oob_i32).is_err());
+
+    // sint32 = 2^40 rejected on decode
+    let mut pb_oob_s32 = vec![0x10];
+    push_varint(&mut pb_oob_s32, 1u64 << 40);
+    assert!(proto::from_proto(&schema, 0, &pb_oob_s32).is_err());
+
+    // int32 / sint32 out-of-range rejected on encode
+    let mut b_i32 = Builder::new_vec();
+    b_i32.begin_tagged().unwrap();
+    b_i32.u64(1).unwrap();
+    b_i32.i64(1i64 << 40).unwrap();
+    b_i32.end().unwrap();
+    assert!(proto::to_proto(&schema, 0, &b_i32.finish_vec().unwrap()).is_err());
+
+    let mut b_s32 = Builder::new_vec();
+    b_s32.begin_tagged().unwrap();
+    b_s32.u64(2).unwrap();
+    b_s32.i64(1i64 << 40).unwrap();
+    b_s32.end().unwrap();
+    assert!(proto::to_proto(&schema, 0, &b_s32.finish_vec().unwrap()).is_err());
+
+    // 5-byte varint 0xFFFF_FFFF for int32 decodes as -1
+    let pb_neg1 = [0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+    let fl_neg1 = proto::from_proto(&schema, 0, &pb_neg1).unwrap();
+    let f_neg1 = Flat::from_bytes_validated(&fl_neg1).unwrap();
+    assert_eq!(f_neg1.root().tag(1).unwrap().unwrap().as_i64().unwrap(), -1);
+
+    // 64-bit sint64 map keys with KEY_BIT64 preserve negative 64-bit keys across proto round-trip
+    let mut b_map = Builder::new_vec();
+    b_map.begin_tagged().unwrap();
+    b_map.u64(3).unwrap();
+    b_map.begin_map().unwrap();
+    b_map.i64(-5_000_000_000).unwrap();
+    b_map.bytes(b"bigneg").unwrap();
+    b_map.i64(42).unwrap();
+    b_map.bytes(b"pos").unwrap();
+    b_map.end().unwrap();
+    b_map.end().unwrap();
+    let fl_map = b_map.finish_vec().unwrap();
+    let pb_map = proto::to_proto(&schema, 0, &fl_map).unwrap();
+    let fl_map_rt = proto::from_proto(&schema, 0, &pb_map).unwrap();
+    let f_rt = Flat::from_bytes_validated(&fl_map_rt).unwrap();
+    let m = f_rt.root().tag(3).unwrap().unwrap();
+    assert_eq!(
+        m.get_int(-5_000_000_000).unwrap().unwrap().as_bytes().unwrap(),
+        b"bigneg"
+    );
+    assert_eq!(m.get_int(42).unwrap().unwrap().as_bytes().unwrap(), b"pos");
+
+    // Duplicate proto map entries deduplicate (last-wins) and produce canonical Flat
+    let mut pb_dup = Vec::new();
+    let entry1 = b"\x0a\x01a\x12\x05first";
+    let entry2 = b"\x0a\x01a\x12\x06second";
+    for entry in [&entry1[..], &entry2[..]] {
+        pb_dup.push((4 << 3) | 2);
+        push_varint(&mut pb_dup, entry.len() as u64);
+        pb_dup.extend_from_slice(entry);
+    }
+    let fl_dup = proto::from_proto(&schema, 0, &pb_dup).unwrap();
+    let f_dup = Flat::from_bytes(&fl_dup).unwrap();
+    f_dup.validate_canonical().unwrap();
+    assert_eq!(
+        f_dup
+            .root()
+            .tag(4)
+            .unwrap()
+            .unwrap()
+            .get_bytes(b"a")
+            .unwrap()
+            .unwrap()
+            .as_bytes()
+            .unwrap(),
+        b"second"
+    );
+
+    // Duplicate parsed numeric JSON map keys ("01" and "1") deduplicate (last-wins) into canonical Flat
+    #[cfg(feature = "json")]
+    {
+        let i32_map_schema = Schema {
+            root_type: Some(0),
+            version: Some(1),
+            types: vec![TypeDef {
+                name: "IntMap".into(),
+                kind: TypeKind::Tagged,
+                fields: vec![FieldDef {
+                    tag: 1,
+                    name: "by_id".into(),
+                    ftype: FieldType::String,
+                    flags: FieldFlags::NONE.with_map_key(FieldType::Int),
+                    target: None,
+                    defval: None,
+                    meta: None,
+                }],
+                values: vec![],
+                oneofs: vec![],
+            }],
+        };
+        let fl_json_dup = json::from_json_with_schema(
+            &i32_map_schema,
+            0,
+            &j!({"by_id": {"01": "first", "1": "second"}}),
+        )
+        .unwrap();
+        let f_json_dup = Flat::from_bytes(&fl_json_dup).unwrap();
+        f_json_dup.validate_canonical().unwrap();
+        assert_eq!(
+            f_json_dup
+                .root()
+                .tag(1)
+                .unwrap()
+                .unwrap()
+                .get_int(1)
+                .unwrap()
+                .unwrap()
+                .as_bytes()
+                .unwrap(),
+            b"second"
+        );
+    }
+
+    // CBOR enforces schema scalar types and 32-bit bounds
+    #[cfg(feature = "cbor")]
+    {
+        let bad_type = [0xA1, 0x01, 0x63, b'a', b'b', b'c']; // { 1: "abc" } for int32 field
+        assert!(cbor::from_cbor_with_schema(&schema, 0, &bad_type).is_err());
+
+        let oob_int = [0xA1, 0x01, 0x1B, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]; // { 1: 2^40 }
+        assert!(cbor::from_cbor_with_schema(&schema, 0, &oob_int).is_err());
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_struct_auto_tagged_tuple_last_wins_and_schema_roundtrips() {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct AutoCfg {
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries: Option<u8>,
+        enabled: bool,
+    }
+
+    // 1. Auto-tagged TAGGED wire/flat with unsorted tags, duplicate tag (last-wins),
+    //    and unknown higher tag ignored by Deserialize.
+    let mut enc = Encoder::to_vec();
+    enc.tagged(|t| {
+        t.field_bytes(1, b"stale.local")?;
+        t.field_u64(2, 8080)?;
+        t.field_bytes(1, b"fresh.local")?;
+        t.field_bytes(99, b"future-field")?;
+        t.field_bool(4, true)
+    })
+    .unwrap();
+    let cfg_from_wire: AutoCfg = serde_bridge::from_wire(&enc.finish_vec()).unwrap();
+    assert_eq!(
+        cfg_from_wire,
+        AutoCfg {
+            host: "fresh.local".into(),
+            port: 8080,
+            retries: None,
+            enabled: true,
+        }
+    );
+
+    // 2. Dense LIST (tuple) with NONE holes populates struct in declaration order.
+    let mut enc_list = Encoder::to_vec();
+    enc_list
+        .list(|l| {
+            l.bytes(b"tuple.local")?;
+            l.u64(443)?;
+            l.none()?;
+            l.bool(false)
+        })
+        .unwrap();
+    let cfg_from_tuple: AutoCfg = serde_bridge::from_wire(&enc_list.finish_vec()).unwrap();
+    assert_eq!(
+        cfg_from_tuple,
+        AutoCfg {
+            host: "tuple.local".into(),
+            port: 443,
+            retries: None,
+            enabled: false,
+        }
+    );
+
+    // 3. to_flat_tagged / to_wire_tagged with skip_serializing_if preserves 1-based tags.
+    let skipped = AutoCfg {
+        host: "node.local".into(),
+        port: 5227,
+        retries: None,
+        enabled: true,
+    };
+    let flat_tagged = serde_bridge::to_flat_tagged(&skipped).unwrap();
+    let rt_flat = Flat::from_bytes(&flat_tagged).unwrap();
+    assert_eq!(rt_flat.root().kind().unwrap(), fval::flat::Kind::Tagged);
+    assert_eq!(
+        rt_flat.root().tag(1).unwrap().unwrap().as_bytes().unwrap(),
+        b"node.local"
+    );
+    assert_eq!(rt_flat.root().tag(2).unwrap().unwrap().as_u64().unwrap(), 5227);
+    assert!(rt_flat.root().tag(3).unwrap().is_none());
+    assert_eq!(rt_flat.root().tag(4).unwrap().unwrap().as_bool().unwrap(), true);
+    let rt_cfg: AutoCfg = serde_bridge::from_flat(&flat_tagged).unwrap();
+    assert_eq!(rt_cfg, skipped);
+
+    // Also Verify wire_tagged preserves omitted tag numbers via skip_field!
+    let wire_tagged = serde_bridge::to_wire_tagged(&skipped).unwrap();
+    let rt_wire_cfg: AutoCfg = serde_bridge::from_wire(&wire_tagged).unwrap();
+    assert_eq!(rt_wire_cfg, skipped);
+
+    // 4. Sparse-tagged schema-driven Serde round-trip with nested struct, tuple, enum, vec, map.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Role {
+        Edge,
+        Relay,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Coord {
+        x: i32,
+        z: i32,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct SparseMsg {
+        role: Role,
+        items: Vec<Coord>,
+        meta: BTreeMap<String, Coord>,
+        packed: Vec<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primary: Option<Coord>,
+    }
+
+    let schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![
+            TypeDef {
+                name: "SparseMsg".into(),
+                kind: TypeKind::Tagged,
+                fields: vec![
+                    FieldDef {
+                        tag: 10,
+                        name: "role".into(),
+                        ftype: FieldType::Enum,
+                        flags: FieldFlags::NONE,
+                        target: Some(2),
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 25,
+                        name: "items".into(),
+                        ftype: FieldType::Tagged,
+                        flags: FieldFlags(FieldFlags::REPEATED),
+                        target: Some(1),
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 42,
+                        name: "meta".into(),
+                        ftype: FieldType::Tagged,
+                        flags: FieldFlags::NONE.with_map_key(FieldType::String),
+                        target: Some(1),
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 50,
+                        name: "packed".into(),
+                        ftype: FieldType::Sint,
+                        flags: FieldFlags(FieldFlags::PACKED),
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 77,
+                        name: "primary".into(),
+                        ftype: FieldType::Tagged,
+                        flags: FieldFlags::NONE,
+                        target: Some(1),
+                        defval: None,
+                        meta: None,
+                    },
+                ],
+                values: vec![],
+                oneofs: vec![],
+            },
+            TypeDef {
+                name: "Coord".into(),
+                kind: TypeKind::Tuple,
+                fields: vec![
+                    FieldDef {
+                        tag: 1,
+                        name: "x".into(),
+                        ftype: FieldType::Int,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 3,
+                        name: "z".into(),
+                        ftype: FieldType::Int,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                ],
+                values: vec![],
+                oneofs: vec![],
+            },
+            TypeDef {
+                name: "Role".into(),
+                kind: TypeKind::Enum,
+                fields: vec![],
+                values: vec![
+                    EnumVal {
+                        number: 1,
+                        name: "EDGE".into(),
+                    },
+                    EnumVal {
+                        number: 5,
+                        name: "RELAY".into(),
+                    },
+                ],
+                oneofs: vec![],
+            },
+        ],
+    };
+
+    let msg = SparseMsg {
+        role: Role::Relay,
+        items: vec![Coord { x: -3, z: 9 }, Coord { x: 4, z: -1 }],
+        meta: BTreeMap::from([("home".into(), Coord { x: 1, z: 2 })]),
+        packed: vec![-100, 0, 12345],
+        primary: Some(Coord { x: 7, z: 8 }),
+    };
+
+    let schema_flat = serde_bridge::to_flat_with_schema(&schema, 0, &msg).unwrap();
+    let f = Flat::from_bytes_validated(&schema_flat).unwrap();
+    assert_eq!(f.root().tag(10).unwrap().unwrap().as_i64().unwrap(), 5);
+    assert_eq!(f.root().tag(50).unwrap().unwrap().kind().unwrap(), fval::flat::Kind::Vec);
+    let primary_val = f.root().tag(77).unwrap().unwrap();
+    assert_eq!(primary_val.kind().unwrap(), fval::flat::Kind::List);
+    assert!(primary_val.tag(2).unwrap().is_none());
+
+    // Round-trip through Protobuf wire + Flat + Wire + Serde!
+    let pb = proto::to_proto(&schema, 0, &schema_flat).unwrap();
+    let from_pb_flat = proto::from_proto(&schema, 0, &pb).unwrap();
+    let decoded_schema: SparseMsg =
+        serde_bridge::from_flat_with_schema(&schema, 0, &from_pb_flat).unwrap();
+    assert_eq!(decoded_schema, msg);
+
+    let schema_wire = serde_bridge::to_wire_with_schema(&schema, 0, &msg).unwrap();
+    let decoded_wire: SparseMsg =
+        serde_bridge::from_wire_with_schema(&schema, 0, &schema_wire).unwrap();
+    assert_eq!(decoded_wire, msg);
 }

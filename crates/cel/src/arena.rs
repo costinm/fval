@@ -46,6 +46,20 @@ impl<'a> Arena<'a> {
         self.pos
     }
 
+    /// Copy raw bytes into an already-allocated range (`offset..offset + bytes.len() <= pos`).
+    pub fn write_allocated(&mut self, offset: usize, bytes: &[u8]) -> Option<()> {
+        let end = offset.checked_add(bytes.len())?;
+        if end > self.pos {
+            return None;
+        }
+        // SAFETY: offset..end is an exclusively owned range inside `self.ptr..self.pos`
+        // previously reserved via `alloc()`, and no live slice overlaps it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+        }
+        Some(())
+    }
+
     /// Copy an initialized, finalized allocation into a disjoint output range.
     /// Offsets are checked here; callers never reconstruct pointers or slices
     /// from serialized descriptors. No reference to the source escapes.

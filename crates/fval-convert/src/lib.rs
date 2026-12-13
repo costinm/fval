@@ -4,17 +4,35 @@
 //! common Part 2 aligned flat buffer (`fval::flat::Flat`), which can be inspected,
 //! evaluated by CEL, or forwarded locally in place—and serialized to Part 1 (`fval::wire`)
 //! only when crossing a framed wire transport (QUIC / encrypted streams).
+//!
+//! With `default-features = false, features = ["serde"]`, zero-copy Serde deserialization
+//! (`from_flat_with_schema_view`, `from_wire_with_schema_view`, `from_flat_zero_copy`,
+//! `from_wire_zero_copy`) and streaming wire serialization work in pure `#![no_std]` with
+//! zero heap allocations.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "cbor")]
 pub mod cbor;
+#[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "std")]
 pub mod proto;
+#[cfg(feature = "serde")]
 pub mod serde_bridge;
+#[cfg(feature = "serde")]
+mod serde_zero;
 
+#[cfg(feature = "std")]
 use std::fmt;
 
 pub use fval;
 
 /// Conversion error across JSON, Protobuf, CBOR, Serde, and `fval`.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConvertError {
     Fval(fval::Error),
@@ -27,14 +45,17 @@ pub enum ConvertError {
     Base64,
 }
 
+#[cfg(feature = "std")]
 pub type Result<T> = std::result::Result<T, ConvertError>;
 
+#[cfg(feature = "std")]
 impl From<fval::Error> for ConvertError {
     fn from(e: fval::Error) -> Self {
         Self::Fval(e)
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Display for ConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -50,9 +71,11 @@ impl fmt::Display for ConvertError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ConvertError {}
 
 /// Standard RFC 4648 base64 encode (zero external dependencies).
+#[cfg(feature = "std")]
 pub fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -78,6 +101,7 @@ pub fn b64_encode(input: &[u8]) -> String {
 }
 
 /// Standard RFC 4648 base64 decode (accepts standard or URL-safe alphabet, padded or unpadded).
+#[cfg(feature = "std")]
 pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
@@ -113,16 +137,12 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Look up a [`fval::schema::TypeDef`] by index in `schema`.
-pub(crate) fn get_type(schema: &fval::schema::Schema, idx: u32) -> Result<&fval::schema::TypeDef> {
-    schema
-        .types
-        .get(idx as usize)
-        .ok_or_else(|| ConvertError::Schema(format!("type index {idx} out of range")))
-}
-
-/// Byte stride for `PACKED` (`VEC`) scalar field types.
-pub(crate) fn packed_stride(ftype: fval::schema::FieldType, flags: fval::schema::FieldFlags) -> Result<u32> {
+/// Byte stride for `PACKED` (`VEC`) scalar field types (pure `#![no_std]` helper).
+#[cfg(any(feature = "std", feature = "serde"))]
+pub(crate) fn packed_stride_nostd(
+    ftype: fval::schema::FieldType,
+    flags: fval::schema::FieldFlags,
+) -> core::result::Result<u32, fval::Error> {
     use fval::schema::{FieldFlags, FieldType};
     match ftype {
         FieldType::Bool => Ok(1),
@@ -131,8 +151,22 @@ pub(crate) fn packed_stride(ftype: fval::schema::FieldType, flags: fval::schema:
         }
         FieldType::Fixed32 | FieldType::Sfixed32 | FieldType::F32 | FieldType::Enum => Ok(4),
         FieldType::Fixed64 | FieldType::Sfixed64 | FieldType::F64 => Ok(8),
-        _ => Err(ConvertError::Schema(format!(
-            "field type {ftype:?} cannot be PACKED"
-        ))),
+        _ => Err(fval::Error::Unsupported),
     }
+}
+
+/// Look up a [`fval::schema::TypeDef`] by index in `schema`.
+#[cfg(feature = "std")]
+pub(crate) fn get_type(schema: &fval::schema::Schema, idx: u32) -> Result<&fval::schema::TypeDef> {
+    schema
+        .types
+        .get(idx as usize)
+        .ok_or_else(|| ConvertError::Schema(format!("type index {idx} out of range")))
+}
+
+/// Byte stride for `PACKED` (`VEC`) scalar field types.
+#[cfg(feature = "std")]
+pub(crate) fn packed_stride(ftype: fval::schema::FieldType, flags: fval::schema::FieldFlags) -> Result<u32> {
+    packed_stride_nostd(ftype, flags)
+        .map_err(|_| ConvertError::Schema(format!("field type {ftype:?} cannot be PACKED")))
 }

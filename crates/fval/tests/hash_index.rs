@@ -493,3 +493,65 @@ fn bench_hash_index_vs_binary_and_linear() {
     let f_set = Flat::from_bytes_with_index_validated(&set_data, &set_idx).unwrap();
     assert!(f_set.root().contains_bytes(b"member_0063").unwrap());
 }
+
+#[test]
+fn malformed_bucket_zero_idx_rejected_without_underflow() {
+    let data = build_string_map(16);
+    let mut idx = flat::build_index(&data, IndexOptions::default()).unwrap();
+    // Corrupt every bucket of table 0 (32 u16 buckets -> 16 words at word 0..16) to 0x1000
+    // (fingerprint 1, 1-based dir_idx = 0). Must return Err(Error::Invalid) in debug without panic.
+    for w in 0..16 {
+        let o = w * 4;
+        idx[o..o + 4].copy_from_slice(&0x1000_1000u32.to_le_bytes());
+    }
+    assert!(Flat::from_bytes_with_index_validated(&data, &idx).is_err());
+    let unvalidated = Flat::from_bytes_with_index(&data, &idx).unwrap();
+    assert_eq!(
+        unvalidated.root().get_bytes(b"key_00000_payload_tag").unwrap_err(),
+        Error::Invalid
+    );
+}
+
+#[test]
+fn aliased_dir_word_with_differing_counts_rejected() {
+    let mut words: Vec<u32> = Vec::with_capacity(35);
+    for i in 0..16u32 {
+        words.push(i);
+        words.push(i + 100);
+    }
+    // Two MAP slots pointing to dir_word=0 (base_word=32, rel=32) with counts 16 and 10.
+    words.push(0xC800_0000 | (32 << 12) | 16);
+    words.push(0xC800_0000 | (32 << 12) | 10);
+    words.push(0xC000_0002); // root LIST footer, count=2
+    let mut forged_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(Flat::from_bytes_validated(&forged_bytes).is_ok());
+
+    // build_index itself rejects aliasing slots with different counts.
+    assert!(matches!(
+        flat::build_index(
+            &forged_bytes,
+            IndexOptions {
+                min_entries: 16,
+                ..Default::default()
+            }
+        ),
+        Err(Error::Invalid | Error::Bounds)
+    ));
+
+    // Also verify attaching a valid index built for (16, 16) onto (16, 10) fails validate_all().
+    let slot16 = (0xC800_0000u32 | (32 << 12) | 16).to_le_bytes();
+    let mut uniform = forged_bytes.clone();
+    uniform[33 * 4..34 * 4].copy_from_slice(&slot16);
+    let idx = flat::build_index(
+        &uniform,
+        IndexOptions {
+            min_entries: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(Flat::from_bytes_with_index(&forged_bytes, &idx).unwrap().validate_all().is_err());
+    // Sanity: uniform validates cleanly.
+    assert!(Flat::from_bytes_with_index_validated(&uniform, &idx).is_ok());
+    let _ = &mut forged_bytes;
+}

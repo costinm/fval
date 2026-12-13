@@ -16,6 +16,9 @@ pub mod document;
 pub mod java;
 pub mod markdown;
 pub mod proto;
+pub mod proto_binary;
+pub mod proto_export;
+pub mod proto_import;
 pub mod rust_parse;
 pub mod rustdoc;
 pub mod schema_bridge;
@@ -24,6 +27,23 @@ pub mod vtable;
 pub mod xip_vtable;
 
 pub use component::{rust_component, rust_specs};
+
+/// Canonical proto3 extension definitions for authoring `(fval.*)` schemas.
+pub const FVAL_OPTIONS_PROTO: &str = include_str!("fval.proto");
+
+/// Encode a canonical [`fval_schema::SchemaDoc`] as RFC 8949 CBOR via `fval-convert`.
+pub fn encode_schema_rfc_cbor(doc: &fval_schema::SchemaDoc) -> Result<Vec<u8>> {
+    let fval_bytes = doc.encode_fval()?;
+    let flat = fval::flat::Flat::from_bytes(&fval_bytes).map_err(|e| anyhow!("schema flat error: {e}"))?;
+    fval_convert::cbor::to_cbor(flat.root()).map_err(|e| anyhow!("encode RFC CBOR schema: {e}"))
+}
+
+/// Decode an RFC 8949 CBOR-encoded [`fval_schema::SchemaDoc`] via `fval-convert`.
+pub fn decode_schema_rfc_cbor(bytes: &[u8]) -> Result<fval_schema::SchemaDoc> {
+    let fval_bytes =
+        fval_convert::cbor::from_cbor(bytes).map_err(|e| anyhow!("decode RFC CBOR schema: {e}"))?;
+    fval_schema::SchemaDoc::decode_fval(&fval_bytes)
+}
 
 const STANDARD_ERRORS: &[&str] = &[
     "unauthenticated",
@@ -143,17 +163,13 @@ pub fn rust_cbor_api(methods: &[ApiMethod]) -> String {
                 rust_field_name(&field.name)
             ));
         }
-        output.push_str("        encoder.end().ok()?;\n        Some(encoder.len())\n    }\n\n    /// Decode a numeric-tagged wire container; reject unknown, duplicate, or missing tags.\n    pub fn decode_cbor(input: &[u8]) -> Option<Self> {\n        let mut decoder = fval::wire::Decoder::new(input);\n        decoder.begin_tagged_or_map().ok()?;\n        let mut values = [None; ");
+        output.push_str("        encoder.end().ok()?;\n        Some(encoder.len())\n    }\n\n    /// Decode a numeric-tagged wire container (last-wins on repeated tags); reject unknown or missing tags.\n    pub fn decode_cbor(input: &[u8]) -> Option<Self> {\n        let mut decoder = fval::wire::Decoder::new(input);\n        decoder.begin_tagged_or_map().ok()?;\n        let mut values = [None; ");
         output.push_str(&method.response.fields.len().to_string());
-        output.push_str("];\n        let mut count = 0usize;\n        while !decoder.at_container_end() {\n            count += 1;\n            if count > ");
-        output.push_str(&method.response.fields.len().to_string());
-        output.push_str(" { return None; }\n            let tag = decoder.u64().ok()?;\n            let index = match tag {\n");
+        output.push_str("];\n        while !decoder.at_container_end() {\n            let tag = decoder.u64().ok()?;\n            let index = match tag {\n");
         for (index, field) in method.response.fields.iter().enumerate() {
             output.push_str(&format!("                {} => {},\n", field.index, index));
         }
-        output.push_str("                _ => return None,\n            };\n            if values[index].is_some() { return None; }\n            values[index] = Some(decoder.u64().ok()?);\n        }\n        if count != ");
-        output.push_str(&method.response.fields.len().to_string());
-        output.push_str(" || !decoder.is_finished() { return None; }\n        Some(Self {\n");
+        output.push_str("                _ => return None,\n            };\n            values[index] = Some(decoder.u64().ok()?);\n        }\n        if !decoder.is_finished() { return None; }\n        Some(Self {\n");
         for (index, field) in method.response.fields.iter().enumerate() {
             output.push_str(&format!(
                 "            {}: values[{}]?,\n",
@@ -193,15 +209,15 @@ fn render_borrowed_cbor_response(output: &mut String, method: &ApiMethod) {
         });
         if !f.required { output.push_str("        }\n"); }
     }
-    output.push_str("        encoder.end().ok()?;\n        Some(encoder.len())\n    }\n    /// Decode; reject unknown, duplicate, malformed, or missing required fields.\n");
+    output.push_str("        encoder.end().ok()?;\n        Some(encoder.len())\n    }\n    /// Decode (last-wins on repeated tags); reject unknown, malformed, or missing required fields.\n");
     let input_ty = if has_text { "&'a [u8]" } else { "&[u8]" };
     output.push_str(&format!("    pub fn decode_cbor(input: {input_ty}) -> Option<Self> {{\n        let mut decoder = fval::wire::Decoder::new(input);\n        decoder.begin_tagged_or_map().ok()?;\n"));
     for f in fields { output.push_str(&format!("        let mut {} = None;\n", rust_field_name(&f.name))); }
-    output.push_str(&format!("        let mut count = 0usize;\n        while !decoder.at_container_end() {{\n            count += 1;\n            if count > {} {{ return None; }}\n            match decoder.u64().ok()? {{\n", fields.len()));
+    output.push_str("        while !decoder.at_container_end() {\n            match decoder.u64().ok()? {\n");
     for f in fields {
         let field = rust_field_name(&f.name);
         let value = if f.value_type == "string" { "core::str::from_utf8(decoder.bytes().ok()?).ok()?" } else { "decoder.u64().ok()?" };
-        output.push_str(&format!("                {} => {{ if {field}.is_some() {{ return None; }} {field} = Some({value}); }},\n", f.index));
+        output.push_str(&format!("                {} => {field} = Some({value}),\n", f.index));
     }
     output.push_str("                _ => return None,\n            }\n        }\n        if !decoder.is_finished() { return None; }\n        Some(Self {\n");
     for f in fields { let field = rust_field_name(&f.name); output.push_str(&format!("            {field}: {field}{},\n", if f.required { "?" } else { "" })); }
@@ -433,14 +449,17 @@ fn render_cbor_codec(output: &mut String, name: &str, fields: &[ApiField], rows:
         output.push_str(&close);
     }
     output.push_str("        e.end().ok()?;\n        Some(e.len())\n    }\n\n");
-    output.push_str("    /// Decode the tag-keyed wire container of `API.md`. Duplicate known tags are\n    /// rejected; unknown tags are skipped so a newer peer's extra fields do not break an older one.\n    pub fn decode_cbor(input: &[u8]) -> Result<Self, String> {\n");
+    output.push_str("    /// Decode the tag-keyed wire container of `API.md` (last-wins on repeated tags).\n    /// Unknown tags are skipped so a newer peer's extra fields do not break an older one.\n    pub fn decode_cbor(input: &[u8]) -> Result<Self, String> {\n");
     output.push_str("        let mut d = fval::wire::Decoder::new(input);\n        d.begin_tagged_or_map().map_err(|_| \"not a CBOR map\")?;\n        let mut out = Self::default();\n");
+    let has_required = fields.iter().any(|f| f.required);
     let wide_seen = fields.len() > 64;
-    if wide_seen {
-        let words = fields.len().div_ceil(64);
-        output.push_str(&format!("        let mut seen = [0u64; {words}];\n"));
-    } else {
-        output.push_str("        let mut seen = 0u64;\n");
+    if has_required {
+        if wide_seen {
+            let words = fields.len().div_ceil(64);
+            output.push_str(&format!("        let mut seen = [0u64; {words}];\n"));
+        } else {
+            output.push_str("        let mut seen = 0u64;\n");
+        }
     }
     output.push_str("        while !d.at_container_end() {\n            let tag = d.u64().map_err(|_| \"invalid field tag\")?;\n            match tag {\n");
     for (idx, field) in fields.iter().enumerate() {
@@ -468,23 +487,21 @@ fn render_cbor_codec(output: &mut String, name: &str, fields: &[ApiField], rows:
             }
             }
         };
-        let dup_check = if wide_seen {
-            let w = idx / 64;
-            let b = idx % 64;
-            format!(
-                "if (seen[{w}] & (1u64 << {b})) != 0 {{ return Err(\"duplicate field `{}`\".to_owned()); }} seen[{w}] |= 1u64 << {b};",
-                field.name
-            )
+        let seen_mark = if field.required {
+            if wide_seen {
+                let w = idx / 64;
+                let b = idx % 64;
+                format!("seen[{w}] |= 1u64 << {b}; ")
+            } else {
+                format!("seen |= 1u64 << {idx}; ")
+            }
         } else {
-            format!(
-                "if (seen & (1u64 << {idx})) != 0 {{ return Err(\"duplicate field `{}`\".to_owned()); }} seen |= 1u64 << {idx};",
-                field.name
-            )
+            String::new()
         };
         let assign = if field.required {
-            format!("{{ {dup_check} out.{member} = {decode}; }}")
+            format!("{{ {seen_mark}out.{member} = {decode}; }}")
         } else {
-            format!("{{ {dup_check} out.{member} = Some({decode}); }}")
+            format!("{{ {seen_mark}out.{member} = Some({decode}); }}")
         };
         output.push_str(&format!("                {} => {assign}\n", field.index));
     }
@@ -521,10 +538,7 @@ pub(crate) fn pascal_identifier(value: &str) -> String {
 }
 
 pub(crate) fn rust_field_name(value: &str) -> String {
-    match value {
-        "type" | "match" | "ref" | "self" | "super" | "crate" => format!("r#{value}"),
-        _ => value.to_owned(),
-    }
+    crate::c_struct::safe_rust_ident(value)
 }
 
 fn rust_value_type(value_type: &str, required: bool, rows: &[String]) -> String {

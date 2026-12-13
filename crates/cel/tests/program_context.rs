@@ -17,8 +17,12 @@ fn context_replaces_inserts_and_rejects_invalid_updates_atomically() {
 }
 
 #[test]
-fn context_rejects_duplicate_and_non_integer_keys() {
-    assert!(Context::new(&[op::MAP, 1, 0, 1, 1, op::BREAK], 16, 8).is_err());
+fn context_uses_last_wins_on_duplicate_and_rejects_non_integer_keys() {
+    let mut dup = Context::new(&[op::MAP, 1, 0, 1, 1, op::BREAK], 16, 8).unwrap();
+    assert_eq!(dup.get(1), Some(&[1][..]));
+    dup.set(1, &[9]).unwrap();
+    assert_eq!(dup.get(1), Some(&[9][..]));
+    assert_eq!(dup.encoded(), &[op::MAP, 1, 9, op::BREAK]);
     assert!(Context::new(&[op::MAP, 0x81, b'x', 0, op::BREAK], 16, 8).is_err());
 }
 

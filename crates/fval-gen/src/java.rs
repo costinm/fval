@@ -220,7 +220,7 @@ fn java_reserved() -> &'static [&'static str] {
 /// Java type for one API field type. Returns `(type, is_primitive)`.
 fn java_type(value_type: &str, required: bool) -> (String, bool) {
     if let Some(item) = value_type.strip_suffix("[]") {
-        let (item_type, _) = java_type(item, true);
+        let (item_type, _) = java_type(item, false);
         return (format!("List<{item_type}>"), false);
     }
     let (base, primitive) = match value_type {

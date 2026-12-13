@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use prost::Message;
 use prost_types::FileDescriptorSet;
 
-use crate::api_schema::SchemaDoc;
+use fval_schema::api_schema::SchemaDoc;
 
 /// Encode `doc` as a binary `google.protobuf.FileDescriptorSet` containing one `FileDescriptorProto`.
 ///

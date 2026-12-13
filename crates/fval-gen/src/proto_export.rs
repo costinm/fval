@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
-use crate::api_schema::{
+use fval_schema::api_schema::{
     ComponentDef, EnumValueDef, FieldDef, MapKeyKind, MethodDef, SchemaDoc, ShapeDef, TypeDef,
     TypeKind,
 };
@@ -465,6 +465,7 @@ fn write_field(out: &mut String, f: &FieldDef, indent: usize, in_oneof: bool) {
             .unwrap_or(match mk {
                 MapKeyKind::String => "string",
                 MapKeyKind::Int => "int64",
+                MapKeyKind::Bool => "bool",
             });
         let _ = writeln!(
             out,
@@ -867,7 +868,7 @@ fn to_pascal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_schema::{ErrorDef, SCHEMA_FORMAT};
+    use fval_schema::api_schema::{ErrorDef, SCHEMA_FORMAT};
     use crate::proto_import::schema_doc_from_descriptor_set;
 
     fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1062,7 +1063,7 @@ mod tests {
             options: BTreeMap::new(),
         };
 
-        let proto = doc.to_proto();
+        let proto = schema_doc_to_proto(&doc);
         assert!(proto.contains("syntax = \"proto3\";"));
         assert!(proto.contains("package example.demo.v1;"));
         assert!(proto.contains("import \"example/common.proto\";"));
@@ -1085,77 +1086,83 @@ mod tests {
         assert!(proto.contains("option (fval.method_id) = 1;"));
         assert!(proto.contains("option (fval.error) = \"unavailable: node busy\";"));
 
-        // Verify SchemaDoc -> fval::schema::Schema -> fval-convert JSON <-> fval4 <-> Protobuf wire!
+        // Verify SchemaDoc -> fval::schema::Schema (and optional fval-convert round-trips).
         let fval_schema = doc.to_fval_schema(Some("NodeStatus")).unwrap();
-        let root_idx = fval_schema.root_type.unwrap();
-        let json_in = serde_json::json!({
-            "name": "esp32c6",
-            "rssi": [-68, -73],
-            "labels": { "lab": "1" },
-            "mode": "MODE_ACTIVE"
-        });
-        let flat_buf = fval_convert::json::from_json_with_schema(&fval_schema, root_idx, &json_in)
-            .expect("json -> fval4 via projected SchemaDoc");
-        let pb_bytes = fval_convert::proto::to_proto(&fval_schema, root_idx, &flat_buf)
-            .expect("fval4 -> proto wire");
-        let rt_flat_buf = fval_convert::proto::from_proto(&fval_schema, root_idx, &pb_bytes)
-            .expect("proto wire -> fval4");
-        let json_out = fval_convert::json::to_json_with_schema(&fval_schema, root_idx, &rt_flat_buf)
-            .expect("fval4 -> json");
-        assert_eq!(json_out["name"], "esp32c6");
-        assert_eq!(json_out["rssi"], serde_json::json!([-68, -73]));
-        assert_eq!(json_out["labels"]["lab"], "1");
-        assert_eq!(json_out["mode"], "MODE_ACTIVE");
+        let _root_idx = fval_schema.root_type.unwrap();
+        {
+            let root_idx = _root_idx;
+            let json_in = serde_json::json!({
+                "name": "esp32c6",
+                "rssi": [-68, -73],
+                "labels": { "lab": "1" },
+                "mode": "MODE_ACTIVE"
+            });
+            let flat_buf = fval_convert::json::from_json_with_schema(&fval_schema, root_idx, &json_in)
+                .expect("json -> fval4 via projected SchemaDoc");
+            let pb_bytes = fval_convert::proto::to_proto(&fval_schema, root_idx, &flat_buf)
+                .expect("fval4 -> proto wire");
+            let rt_flat_buf = fval_convert::proto::from_proto(&fval_schema, root_idx, &pb_bytes)
+                .expect("proto wire -> fval4");
+            let json_out = fval_convert::json::to_json_with_schema(&fval_schema, root_idx, &rt_flat_buf)
+                .expect("fval4 -> json");
+            assert_eq!(json_out["name"], "esp32c6");
+            assert_eq!(json_out["rssi"], serde_json::json!([-68, -73]));
+            assert_eq!(json_out["labels"]["lab"], "1");
+            assert_eq!(json_out["mode"], "MODE_ACTIVE");
+        }
 
         // Full lossless round-trip across SchemaDoc <-> .proto <-> .pb <-> schema.fval <-> RFC CBOR!
-        let rt_doc = SchemaDoc::from_proto("demo.proto", &proto).expect("protox-parse round-trip");
-        assert!(rt_doc.types.iter().all(|t| t.name != "Empty"));
-        assert_eq!(rt_doc.methods[0].request.type_ref, None);
-        let rt_pb = rt_doc.to_proto_descriptor_set("demo.proto").unwrap();
-        let rt_from_pb = SchemaDoc::from_proto_descriptor_set(&rt_pb, None).unwrap();
-        let rt_fval = rt_from_pb.encode_fval().unwrap();
-        let rt_from_fval = SchemaDoc::decode_fval(&rt_fval).unwrap();
-        let rt_cbor = rt_from_fval.encode_rfc_cbor().unwrap();
-        let rt_doc = SchemaDoc::decode_rfc_cbor(&rt_cbor).unwrap();
-        assert_eq!(rt_doc.package.as_deref(), Some("example.demo.v1"));
-        assert_eq!(rt_doc.version.as_deref(), Some("2"));
-        assert_eq!(rt_doc.imports, vec!["example/common.proto"]);
-        assert_eq!(rt_doc.components.len(), 1);
-        assert_eq!(rt_doc.components[0].name, "sys");
-        assert_eq!(rt_doc.components[0].index, Some(49));
-        assert_eq!(rt_doc.methods.len(), 1);
-        assert_eq!(rt_doc.methods[0].name, "sys.status");
-        assert_eq!(rt_doc.methods[0].index, Some(1));
-        assert_eq!(rt_doc.methods[0].component_index, Some(49));
-        assert_eq!(rt_doc.methods[0].errors.len(), 1);
-        assert_eq!(rt_doc.methods[0].errors[0].name, "unavailable");
+        {
+            let rt_doc = crate::proto_import::schema_doc_from_proto("demo.proto", &proto, None)
+                .expect("protox-parse round-trip");
+            assert!(rt_doc.types.iter().all(|t| t.name != "Empty"));
+            assert_eq!(rt_doc.methods[0].request.type_ref, None);
+            let rt_pb = crate::proto_binary::schema_doc_to_descriptor_set(&rt_doc, "demo.proto").unwrap();
+            let rt_from_pb = schema_doc_from_descriptor_set(&rt_pb, None).unwrap();
+            let rt_fval = rt_from_pb.encode_fval().unwrap();
+            let rt_from_fval = SchemaDoc::decode_fval(&rt_fval).unwrap();
+            let rt_cbor = crate::encode_schema_rfc_cbor(&rt_from_fval).unwrap();
+            let rt_doc = crate::decode_schema_rfc_cbor(&rt_cbor).unwrap();
+            assert_eq!(rt_doc.package.as_deref(), Some("example.demo.v1"));
+            assert_eq!(rt_doc.version.as_deref(), Some("2"));
+            assert_eq!(rt_doc.imports, vec!["example/common.proto"]);
+            assert_eq!(rt_doc.components.len(), 1);
+            assert_eq!(rt_doc.components[0].name, "sys");
+            assert_eq!(rt_doc.components[0].index, Some(49));
+            assert_eq!(rt_doc.methods.len(), 1);
+            assert_eq!(rt_doc.methods[0].name, "sys.status");
+            assert_eq!(rt_doc.methods[0].index, Some(1));
+            assert_eq!(rt_doc.methods[0].component_index, Some(49));
+            assert_eq!(rt_doc.methods[0].errors.len(), 1);
+            assert_eq!(rt_doc.methods[0].errors[0].name, "unavailable");
 
-        let rt_mode = rt_doc.types.iter().find(|t| t.name == "Mode").unwrap();
-        assert_eq!(rt_mode.kind, TypeKind::Enum);
-        assert!(rt_mode.allow_alias);
-        assert_eq!(rt_mode.values.len(), 2);
+            let rt_mode = rt_doc.types.iter().find(|t| t.name == "Mode").unwrap();
+            assert_eq!(rt_mode.kind, TypeKind::Enum);
+            assert!(rt_mode.allow_alias);
+            assert_eq!(rt_mode.values.len(), 2);
 
-        let rt_status = rt_doc.types.iter().find(|t| t.name == "NodeStatus").unwrap();
-        assert_eq!(rt_status.kind, TypeKind::Record);
-        assert_eq!(rt_status.reserved_tags, vec![(9, 10)]);
-        assert_eq!(rt_status.reserved_names, vec!["legacy"]);
-        let f_name = rt_status.fields.iter().find(|f| f.name == "name").unwrap();
-        assert!(f_name.required);
-        assert_eq!(f_name.max.as_deref(), Some("32 B"));
-        let f_rssi = rt_status.fields.iter().find(|f| f.name == "rssi").unwrap();
-        assert!(f_rssi.repeated);
-        assert_eq!(f_rssi.options["proto"]["type"], "sint32");
-        assert_eq!(f_rssi.options["proto"]["packed"], true);
-        assert_eq!(f_rssi.options["ui"]["unit"], "dBm");
-        let f_labels = rt_status.fields.iter().find(|f| f.name == "labels").unwrap();
-        assert_eq!(f_labels.map_key, Some(MapKeyKind::String));
-        assert_eq!(f_labels.field_type, "string");
-        let f_mode = rt_status.fields.iter().find(|f| f.name == "mode").unwrap();
-        assert_eq!(f_mode.oneof.as_deref(), Some("detail"));
-        assert_eq!(f_mode.field_type, "Mode");
+            let rt_status = rt_doc.types.iter().find(|t| t.name == "NodeStatus").unwrap();
+            assert_eq!(rt_status.kind, TypeKind::Record);
+            assert_eq!(rt_status.reserved_tags, vec![(9, 10)]);
+            assert_eq!(rt_status.reserved_names, vec!["legacy"]);
+            let f_name = rt_status.fields.iter().find(|f| f.name == "name").unwrap();
+            assert!(f_name.required);
+            assert_eq!(f_name.max.as_deref(), Some("32 B"));
+            let f_rssi = rt_status.fields.iter().find(|f| f.name == "rssi").unwrap();
+            assert!(f_rssi.repeated);
+            assert_eq!(f_rssi.options["proto"]["type"], "sint32");
+            assert_eq!(f_rssi.options["proto"]["packed"], true);
+            assert_eq!(f_rssi.options["ui"]["unit"], "dBm");
+            let f_labels = rt_status.fields.iter().find(|f| f.name == "labels").unwrap();
+            assert_eq!(f_labels.map_key, Some(MapKeyKind::String));
+            assert_eq!(f_labels.field_type, "string");
+            let f_mode = rt_status.fields.iter().find(|f| f.name == "mode").unwrap();
+            assert_eq!(f_mode.oneof.as_deref(), Some("detail"));
+            assert_eq!(f_mode.field_type, "Mode");
 
-        let rt_sample = rt_doc.types.iter().find(|t| t.name == "NodeStatus.Sample").unwrap();
-        assert_eq!(rt_sample.kind, TypeKind::Row);
+            let rt_sample = rt_doc.types.iter().find(|t| t.name == "NodeStatus.Sample").unwrap();
+            assert_eq!(rt_sample.kind, TypeKind::Row);
+        }
     }
 
     #[test]
@@ -1198,7 +1205,7 @@ mod tests {
         }))
         .unwrap();
 
-        let proto = doc.to_proto();
+        let proto = schema_doc_to_proto(&doc);
         assert!(proto.contains("option (fval.c_prefix) = \"xip_ble_\";"));
         assert!(proto.contains("option (fval.c_struct) = true;"));
         assert!(proto.contains("option (fval.c_name) = \"xip_ble_adv_cfg\";"));
@@ -1213,22 +1220,24 @@ mod tests {
         assert!(proto.contains("option (fval.timeout) = \"5s\";"));
         assert!(!proto.contains("_options"));
 
-        let rt = SchemaDoc::from_proto("ble.proto", &proto).unwrap();
-        assert_eq!(rt.options["c"]["prefix"], "xip_ble_");
-        let cfg = rt.types.iter().find(|t| t.name == "AdvConfig").unwrap();
-        assert_eq!(cfg.options["c"]["struct"], true);
-        assert_eq!(cfg.options["c"]["c"], "xip_ble_adv_cfg");
-        assert_eq!(cfg.options["c"]["size_field"], true);
-        assert_eq!(cfg.fields[0].options["c"]["fixed_len"], 6);
-        assert_eq!(cfg.fields[1].options["c"]["max_len"], 32);
-        assert_eq!(cfg.fields[1].options["c"]["len_field"], "name_bytes_len");
-        assert_eq!(cfg.fields[2].options["c"]["kind"], "u8");
-        assert_eq!(cfg.fields[3].options["set"], true);
-        assert_eq!(rt.methods[0].options["access"], "authenticated");
-        assert_eq!(rt.methods[0].options["tier"], "core");
-        assert_eq!(rt.methods[0].options["timeout"], "5s");
-        assert_eq!(rt.methods[0].errors[0].name, "busy");
-        assert_eq!(rt.methods[0].errors[0].description, "radio busy");
+        {
+            let rt = crate::proto_import::schema_doc_from_proto("ble.proto", &proto, None).unwrap();
+            assert_eq!(rt.options["c"]["prefix"], "xip_ble_");
+            let cfg = rt.types.iter().find(|t| t.name == "AdvConfig").unwrap();
+            assert_eq!(cfg.options["c"]["struct"], true);
+            assert_eq!(cfg.options["c"]["c"], "xip_ble_adv_cfg");
+            assert_eq!(cfg.options["c"]["size_field"], true);
+            assert_eq!(cfg.fields[0].options["c"]["fixed_len"], 6);
+            assert_eq!(cfg.fields[1].options["c"]["max_len"], 32);
+            assert_eq!(cfg.fields[1].options["c"]["len_field"], "name_bytes_len");
+            assert_eq!(cfg.fields[2].options["c"]["kind"], "u8");
+            assert_eq!(cfg.fields[3].options["set"], true);
+            assert_eq!(rt.methods[0].options["access"], "authenticated");
+            assert_eq!(rt.methods[0].options["tier"], "core");
+            assert_eq!(rt.methods[0].options["timeout"], "5s");
+            assert_eq!(rt.methods[0].errors[0].name, "busy");
+            assert_eq!(rt.methods[0].errors[0].description, "radio busy");
+        }
     }
 
     #[test]

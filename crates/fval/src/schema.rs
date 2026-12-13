@@ -7,7 +7,7 @@
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 
-use crate::flat::Val;
+use crate::flat::{Flat, Val};
 #[cfg(feature = "alloc")]
 use crate::wire::{Encoder, Sink};
 use crate::{Error, MAX_TAG, Result};
@@ -94,6 +94,7 @@ impl FieldFlags {
     pub const JSON_NUM_ENUM: u32 = 0x0040;
     pub const KEY_FTYPE_SHIFT: u32 = 8;
     pub const KEY_FTYPE_MASK: u32 = 0x0F00;
+    pub const KEY_BIT64: u32 = 0x1000;
 
     #[inline]
     pub const fn has(self, bit: u32) -> bool {
@@ -137,6 +138,24 @@ impl<'a> SchemaView<'a> {
         Self(val)
     }
 
+    /// Construct a zero-copy schema view directly from a validated/parsed [`Flat`] handle.
+    #[inline]
+    pub fn from_flat(flat: Flat<'a>) -> Self {
+        Self(flat.root())
+    }
+
+    /// Validate a flat FVal4 schema buffer (e.g., an mmapped file or untrusted blob) and
+    /// return a zero-copy [`SchemaView`] without heap allocation.
+    pub fn from_bytes_validated(bytes: &'a [u8]) -> Result<Self> {
+        Ok(Self::from_flat(Flat::from_bytes_validated(bytes)?))
+    }
+
+    /// Return the underlying [`Val`] representing the root `Schema` container.
+    #[inline]
+    pub const fn as_val(&self) -> Val<'a> {
+        self.0
+    }
+
     pub fn type_count(&self) -> Result<usize> {
         match self.0.tag(1)? {
             Some(list) => list.len(),
@@ -147,6 +166,19 @@ impl<'a> SchemaView<'a> {
     pub fn type_at(&self, idx: usize) -> Result<TypeDefView<'a>> {
         let list = self.0.tag(1)?.ok_or(Error::Bounds)?;
         Ok(TypeDefView(list.at(idx)?))
+    }
+
+    /// Look up a type definition by UTF-8 name, returning `(type_index, view)`.
+    pub fn type_by_name(&self, name: &[u8]) -> Result<Option<(u32, TypeDefView<'a>)>> {
+        let n = self.type_count()?;
+        for i in 0..n {
+            let td = self.type_at(i)?;
+            if td.name()? == name {
+                let idx = u32::try_from(i).map_err(|_| Error::Bounds)?;
+                return Ok(Some((idx, td)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn root_type(&self) -> Result<Option<u32>> {
@@ -174,6 +206,10 @@ impl<'a> TypeDefView<'a> {
             Some(v) => v.as_bytes(),
             None => Ok(&[]),
         }
+    }
+
+    pub fn name_str(&self) -> Result<&'a str> {
+        core::str::from_utf8(self.name()?).map_err(|_| Error::Invalid)
     }
 
     pub fn kind(&self) -> Result<TypeKind> {
@@ -207,6 +243,23 @@ impl<'a> TypeDefView<'a> {
         Ok(None)
     }
 
+    /// Look up a field matching either its canonical `name` or `FieldMeta.json_name`.
+    pub fn field_by_name_or_json(&self, name: &[u8]) -> Result<Option<FieldDefView<'a>>> {
+        let n = self.field_count()?;
+        for i in 0..n {
+            let f = self.field_at(i)?;
+            if f.name()? == name {
+                return Ok(Some(f));
+            }
+            if let Some(meta) = f.meta()?
+                && meta.json_name()? == Some(name)
+            {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    }
+
     /// Look up a field by 1-based tag (`1..=MAX_TAG`).
     pub fn field_by_tag(&self, tag: u32) -> Result<Option<FieldDefView<'a>>> {
         let n = self.field_count()?;
@@ -217,6 +270,82 @@ impl<'a> TypeDefView<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Number of declared enum values on an `Enum` type definition (tag 4 `LIST`).
+    pub fn enum_value_count(&self) -> Result<usize> {
+        match self.0.tag(4)? {
+            Some(list) => list.len(),
+            None => Ok(0),
+        }
+    }
+
+    /// Zero-copy view of the enum value descriptor at `idx`.
+    pub fn enum_value_at(&self, idx: usize) -> Result<EnumValView<'a>> {
+        let list = self.0.tag(4)?.ok_or(Error::Bounds)?;
+        Ok(EnumValView(list.at(idx)?))
+    }
+
+    /// Look up an enum value descriptor by numeric discriminant.
+    pub fn enum_value_by_number(&self, number: i32) -> Result<Option<EnumValView<'a>>> {
+        let n = self.enum_value_count()?;
+        for i in 0..n {
+            let ev = self.enum_value_at(i)?;
+            if ev.number()? == number {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up an enum value descriptor by symbolic name.
+    pub fn enum_value_by_name(&self, name: &[u8]) -> Result<Option<EnumValView<'a>>> {
+        let n = self.enum_value_count()?;
+        for i in 0..n {
+            let ev = self.enum_value_at(i)?;
+            if ev.name()? == name {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Number of `oneof` groups declared on this type (tag 5 `LIST`).
+    pub fn oneof_count(&self) -> Result<usize> {
+        match self.0.tag(5)? {
+            Some(list) => list.len(),
+            None => Ok(0),
+        }
+    }
+
+    /// Borrow the `oneof` group name at `idx` without allocating.
+    pub fn oneof_at(&self, idx: usize) -> Result<&'a [u8]> {
+        let list = self.0.tag(5)?.ok_or(Error::Bounds)?;
+        list.at(idx)?.as_bytes()
+    }
+}
+
+/// Zero-copy view of an `EnumVal` encoded in Part 2.
+#[derive(Clone, Copy, Debug)]
+pub struct EnumValView<'a>(Val<'a>);
+
+impl<'a> EnumValView<'a> {
+    pub fn number(&self) -> Result<i32> {
+        match self.0.tag(1)? {
+            Some(v) => i32::try_from(v.as_i64()?).map_err(|_| Error::Bounds),
+            None => Ok(0),
+        }
+    }
+
+    pub fn name(&self) -> Result<&'a [u8]> {
+        match self.0.tag(2)? {
+            Some(v) => v.as_bytes(),
+            None => Ok(&[]),
+        }
+    }
+
+    pub fn name_str(&self) -> Result<&'a str> {
+        core::str::from_utf8(self.name()?).map_err(|_| Error::Invalid)
     }
 }
 
@@ -239,6 +368,10 @@ impl<'a> FieldDefView<'a> {
             Some(v) => v.as_bytes(),
             None => Ok(&[]),
         }
+    }
+
+    pub fn name_str(&self) -> Result<&'a str> {
+        core::str::from_utf8(self.name()?).map_err(|_| Error::Invalid)
     }
 
     pub fn ftype(&self) -> Result<FieldType> {
@@ -267,6 +400,48 @@ impl<'a> FieldDefView<'a> {
     pub fn defval(&self) -> Result<Option<&'a [u8]>> {
         match self.0.tag(6)? {
             Some(v) => Ok(Some(v.as_bytes()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Optional extended metadata view (`FieldMeta`, tag 7).
+    pub fn meta(&self) -> Result<Option<FieldMetaView<'a>>> {
+        match self.0.tag(7)? {
+            Some(v) => Ok(Some(FieldMetaView(v))),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Zero-copy view of [`FieldMeta`] encoded in Part 2.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldMetaView<'a>(Val<'a>);
+
+impl<'a> FieldMetaView<'a> {
+    pub fn json_name(&self) -> Result<Option<&'a [u8]>> {
+        match self.0.tag(1)? {
+            Some(v) => Ok(Some(v.as_bytes()?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn json_name_str(&self) -> Result<Option<&'a str>> {
+        match self.json_name()? {
+            Some(b) => Ok(Some(core::str::from_utf8(b).map_err(|_| Error::Invalid)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn cbor_tag(&self) -> Result<Option<u32>> {
+        match self.0.tag(2)? {
+            Some(v) => Ok(Some(u32::try_from(v.as_u64()?).map_err(|_| Error::Bounds)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn oneof_idx(&self) -> Result<Option<u32>> {
+        match self.0.tag(3)? {
+            Some(v) => Ok(Some(u32::try_from(v.as_u64()?).map_err(|_| Error::Bounds)?)),
             None => Ok(None),
         }
     }
@@ -322,6 +497,36 @@ pub struct FieldMeta {
 }
 
 #[cfg(feature = "alloc")]
+struct DecodeBudget {
+    rem_items: usize,
+    rem_bytes: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl DecodeBudget {
+    #[inline]
+    fn charge_item(&mut self) -> Result<()> {
+        self.rem_items = self.rem_items.checked_sub(1).ok_or(Error::ItemLimit)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_bytes(&mut self, len: usize) -> Result<()> {
+        self.rem_bytes = self
+            .rem_bytes
+            .checked_sub(len.saturating_add(1))
+            .ok_or(Error::Bounds)?;
+        Ok(())
+    }
+
+    fn decode_str(&mut self, v: Val<'_>) -> Result<String> {
+        let b = v.as_bytes()?;
+        self.charge_bytes(b.len())?;
+        Ok(core::str::from_utf8(b).map_err(|_| Error::Invalid)?.into())
+    }
+}
+
+#[cfg(feature = "alloc")]
 impl Schema {
     /// Encode this `Schema` as a canonical Part 1 `TAGGED` message.
     pub fn encode_wire<S: Sink>(&self, enc: &mut Encoder<S>) -> Result<()> {
@@ -346,12 +551,25 @@ impl Schema {
         })
     }
 
+    /// Encode this `Schema` directly into a compact aligned Part 2 (`FVal4`) buffer.
+    pub fn encode_flat(&self) -> Result<Vec<u8>> {
+        let mut enc = Encoder::to_vec();
+        self.encode_wire(&mut enc)?;
+        crate::flat::from_wire_value(&enc.finish_vec())
+    }
+
     /// Decode an owned `Schema` from a Part 2 `Val` (`TAGGED` or dense `LIST`).
     pub fn decode_flat(val: Val<'_>) -> Result<Self> {
+        let mut budget = DecodeBudget {
+            rem_items: crate::DEFAULT_MAX_ITEMS,
+            rem_bytes: val.flat_data_len().saturating_mul(4).saturating_add(4096),
+        };
+        budget.charge_item()?;
         let mut types = Vec::new();
         if let Some(list) = val.tag(1)? {
-            for i in 0..list.len()? {
-                types.push(TypeDef::decode_flat(list.at(i)?)?);
+            let n = list.len()?;
+            for i in 0..n {
+                types.push(TypeDef::decode_flat_budgeted(list.at(i)?, &mut budget)?);
             }
         }
         let root_type = match val.tag(2)? {
@@ -418,10 +636,17 @@ impl TypeDef {
     }
 
     pub fn decode_flat(val: Val<'_>) -> Result<Self> {
+        let mut budget = DecodeBudget {
+            rem_items: crate::DEFAULT_MAX_ITEMS,
+            rem_bytes: val.flat_data_len().saturating_mul(4).saturating_add(4096),
+        };
+        Self::decode_flat_budgeted(val, &mut budget)
+    }
+
+    fn decode_flat_budgeted(val: Val<'_>, budget: &mut DecodeBudget) -> Result<Self> {
+        budget.charge_item()?;
         let name = match val.tag(1)? {
-            Some(v) => core::str::from_utf8(v.as_bytes()?)
-                .map_err(|_| Error::Invalid)?
-                .into(),
+            Some(v) => budget.decode_str(v)?,
             None => String::new(),
         };
         let kind = match val.tag(2)? {
@@ -430,22 +655,23 @@ impl TypeDef {
         };
         let mut fields = Vec::new();
         if let Some(list) = val.tag(3)? {
-            for i in 0..list.len()? {
-                fields.push(FieldDef::decode_flat(list.at(i)?)?);
+            let n = list.len()?;
+            for i in 0..n {
+                fields.push(FieldDef::decode_flat_budgeted(list.at(i)?, budget)?);
             }
         }
         let mut values = Vec::new();
         if let Some(list) = val.tag(4)? {
-            for i in 0..list.len()? {
+            let n = list.len()?;
+            for i in 0..n {
+                budget.charge_item()?;
                 let ev = list.at(i)?;
                 let number = match ev.tag(1)? {
                     Some(v) => i32::try_from(v.as_i64()?).map_err(|_| Error::Bounds)?,
                     None => 0,
                 };
                 let ename = match ev.tag(2)? {
-                    Some(v) => core::str::from_utf8(v.as_bytes()?)
-                        .map_err(|_| Error::Invalid)?
-                        .into(),
+                    Some(v) => budget.decode_str(v)?,
                     None => String::new(),
                 };
                 values.push(EnumVal {
@@ -456,10 +682,10 @@ impl TypeDef {
         }
         let mut oneofs = Vec::new();
         if let Some(list) = val.tag(5)? {
-            for i in 0..list.len()? {
-                let s =
-                    core::str::from_utf8(list.at(i)?.as_bytes()?).map_err(|_| Error::Invalid)?;
-                oneofs.push(s.into());
+            let n = list.len()?;
+            for i in 0..n {
+                budget.charge_item()?;
+                oneofs.push(budget.decode_str(list.at(i)?)?);
             }
         }
         Ok(Self {
@@ -503,15 +729,22 @@ impl FieldDef {
     }
 
     pub fn decode_flat(val: Val<'_>) -> Result<Self> {
+        let mut budget = DecodeBudget {
+            rem_items: crate::DEFAULT_MAX_ITEMS,
+            rem_bytes: val.flat_data_len().saturating_mul(4).saturating_add(4096),
+        };
+        Self::decode_flat_budgeted(val, &mut budget)
+    }
+
+    fn decode_flat_budgeted(val: Val<'_>, budget: &mut DecodeBudget) -> Result<Self> {
+        budget.charge_item()?;
         let raw_tag = val.tag(1)?.ok_or(Error::Invalid)?.as_u64()?;
         let tag = u32::try_from(raw_tag).map_err(|_| Error::TagOrder)?;
         if tag == 0 || tag > MAX_TAG {
             return Err(Error::TagOrder);
         }
         let name = match val.tag(2)? {
-            Some(v) => core::str::from_utf8(v.as_bytes()?)
-                .map_err(|_| Error::Invalid)?
-                .into(),
+            Some(v) => budget.decode_str(v)?,
             None => String::new(),
         };
         let ftype = match val.tag(3)? {
@@ -527,11 +760,15 @@ impl FieldDef {
             None => None,
         };
         let defval = match val.tag(6)? {
-            Some(v) => Some(v.as_bytes()?.to_vec()),
+            Some(v) => {
+                let b = v.as_bytes()?;
+                budget.charge_bytes(b.len())?;
+                Some(b.to_vec())
+            }
             None => None,
         };
         let meta = match val.tag(7)? {
-            Some(v) => Some(FieldMeta::decode_flat(v)?),
+            Some(v) => Some(FieldMeta::decode_flat_budgeted(v, budget)?),
             None => None,
         };
         Ok(Self {
@@ -564,12 +801,17 @@ impl FieldMeta {
     }
 
     pub fn decode_flat(val: Val<'_>) -> Result<Self> {
+        let mut budget = DecodeBudget {
+            rem_items: crate::DEFAULT_MAX_ITEMS,
+            rem_bytes: val.flat_data_len().saturating_mul(4).saturating_add(4096),
+        };
+        Self::decode_flat_budgeted(val, &mut budget)
+    }
+
+    fn decode_flat_budgeted(val: Val<'_>, budget: &mut DecodeBudget) -> Result<Self> {
+        budget.charge_item()?;
         let json_name = match val.tag(1)? {
-            Some(v) => Some(
-                core::str::from_utf8(v.as_bytes()?)
-                    .map_err(|_| Error::Invalid)?
-                    .into(),
-            ),
+            Some(v) => Some(budget.decode_str(v)?),
             None => None,
         };
         let cbor_tag = match val.tag(2)? {

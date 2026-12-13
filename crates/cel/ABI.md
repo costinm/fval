@@ -4,7 +4,7 @@ The experimental component is version 1; its contract may change. Embedded runti
 mandatory dedicated port. Address component 52 and the method through an
 existing runtime transport and envelope. This does not define an HTTP endpoint;
 use HTTP only where an existing runtime or gateway actually provides it.
-Payloads and envelope values are CBOR, not JSON.
+Payloads and envelope values use canonical **`fval` Part 1 (`fval2`) framed values**, not JSON or RFC 8949 CBOR.
 
 ## Requests and envelopes
 
@@ -20,20 +20,20 @@ Compile expressions on a trusted host, for example from `crates/cel`:
 
 ```sh
 cargo run --features translate --bin celc -- '1 + 2'
-cargo run --features program-host --bin celc -- --program examples/programs/basic.toml -o program.cbor
+cargo run --features program-host --bin celc -- --program examples/programs/basic.toml -o program.fval
 ```
 
-The first command prints encoded CBOR as hex. In the following diagnostic
-notation `EXPRESSION` means the **decoded CBOR item** from that output, not a
-literal string, hex text, or CBOR byte string. Insert the item as field 1:
+The first command prints encoded `fval` wire bytes as hex. In the following diagnostic
+notation `EXPRESSION` means the **decoded framed value** from that output, not a
+literal string, hex text, or byte slice. Insert the item as field 1:
 
 ```text
 {1: 52, 2: 1, 3: 42, 5: {1: EXPRESSION, 2: {}}}
 ```
 
-Encode the whole envelope as CBOR before sending. A successful reply has key 6
+Encode the whole envelope as an `fval` `TAGGED` (`0xF4`) or `MAP` (`0xF3`) container before sending. A successful reply has key 6
 containing the result; an error has key 7 instead. For method 5, the decoded
-CBOR item from `program.cbor` is the entire key 5 parameters value, not a byte
+item from `program.fval` is the entire key 5 parameters value, not a byte
 string containing the file. The compiled expression and program are opaque to
 ordinary RPC clients; the [encoding reference](EXPRESSION-FORMAT.md) is for
 experimental compiler interoperability.
@@ -99,8 +99,8 @@ Reserved for the module's internal alarm; it is not a public application call.
 
 ## Values, limits and trust
 
-CBOR byte strings are values distinct from text and from raw encoded CBOR items.
-Null (`f6`) is a supported value; undefined (`f7`) is not null and is rejected.
+`fval` byte slices (`0x80..=0xCF`/`0xE8..=0xEA`) are values distinct from encoded containers.
+Null (`NONE`, `0xF0`) is a supported value; undefined / reserved opcodes are rejected.
 This also applies inside result field 6; field 7 is an integer error, never an
 alternative spelling of null. Errors include malformed input, unsupported
 operations, resource exhaustion, type and invocation failures.

@@ -25,7 +25,7 @@ pub struct Program {
 pub struct RuleList {
     /// Nonempty name, unique within the program.
     pub name: String,
-    /// CBOR map with unique unsigned integer keys.
+    /// CBOR map with unsigned integer keys (last-wins on duplicate tags).
     pub context: Vec<u8>,
     /// Rules executed in order until completion or failure.
     pub rules: Vec<Rule>,
@@ -137,20 +137,21 @@ impl Context {
         })
     }
 
-    /// Return the encoded value for a tag, or None if it is absent.
+    /// Return the encoded value for a tag (last-wins), or None if it is absent.
     pub fn get(&self, tag: u64) -> Option<&[u8]> {
         let (items, inner) = crate::support::encoding::container_body(&self.encoded).ok()?;
         let mut reader = Reader::new(inner);
+        let mut found = None;
         for _ in 0..(items / 2) {
             let Some(Item::Uint(key)) = reader.next() else {
                 return None;
             };
             let value = take(&mut reader).ok()?;
             if key == tag {
-                return Some(value);
+                found = Some(value);
             }
         }
-        None
+        found
     }
 
     /// Borrow the complete encoded context map.
@@ -158,7 +159,7 @@ impl Context {
         &self.encoded
     }
 
-    /// Insert or replace a value. On any error the original context is intact.
+    /// Insert or replace a value (removing any duplicate earlier entries for `tag`). On any error the original context is intact.
     pub fn set(&mut self, tag: u64, value: &[u8]) -> Result<(), Code> {
         if value.len() > self.max_value_bytes {
             return Err(Code::Size);
@@ -167,19 +168,37 @@ impl Context {
         one(value)?;
         let (items, inner) = crate::support::encoding::container_body(&self.encoded)?;
         let n = items / 2;
-        let exists = self.get(tag).is_some();
+        let mut last_idx = None;
+        {
+            let mut scan = Reader::new(inner);
+            for idx in 0..n {
+                let Some(Item::Uint(key)) = scan.next() else {
+                    return Err(Code::Malformed);
+                };
+                take(&mut scan)?;
+                if key == tag {
+                    last_idx = Some(idx);
+                }
+            }
+        }
         let mut reader = Reader::new(inner);
         let mut out = vec![0; self.max_bytes];
         let mut writer = Writer::new(&mut out);
         writer.begin_map();
-        for _ in 0..n {
+        for idx in 0..n {
             let Some(Item::Uint(key)) = reader.next() else {
                 return Err(Code::Malformed);
             };
             let old = take(&mut reader)?;
-            writer.uint(key).raw(if key == tag { value } else { old });
+            if key == tag {
+                if Some(idx) == last_idx {
+                    writer.uint(tag).raw(value);
+                }
+            } else {
+                writer.uint(key).raw(old);
+            }
         }
-        if !exists {
+        if last_idx.is_none() {
             writer.uint(tag).raw(value);
         }
         writer.end();

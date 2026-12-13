@@ -695,19 +695,62 @@ fn schema_self_encoding_and_zero_copy_view() {
     assert_eq!(decoded, schema);
 
     // Zero-copy no_std SchemaView
-    let view = SchemaView::new(flat.root());
+    let view = SchemaView::from_bytes_validated(&flat_bytes).unwrap();
     assert_eq!(view.version().unwrap(), Some(1));
-    let td = view.type_at(0).unwrap();
-    assert_eq!(td.name().unwrap(), b"WifiStatus");
+    assert_eq!(view.root_type().unwrap(), Some(0));
+    let (found_idx, td) = view.type_by_name(b"WifiStatus").unwrap().unwrap();
+    assert_eq!(found_idx, 0);
+    assert_eq!(td.name_str().unwrap(), "WifiStatus");
     assert_eq!(td.kind().unwrap(), TypeKind::Tuple);
-    let f2 = td.field_by_name(b"samples").unwrap().unwrap();
+    assert_eq!(td.oneof_count().unwrap(), 0);
+    let f2 = td.field_by_name_or_json(b"rssiSamples").unwrap().unwrap();
     assert_eq!(f2.tag().unwrap(), 2);
+    assert_eq!(f2.name_str().unwrap(), "samples");
     assert!(f2.flags().unwrap().has(FieldFlags::PACKED));
+    let meta = f2.meta().unwrap().unwrap();
+    assert_eq!(meta.json_name_str().unwrap(), Some("rssiSamples"));
     let f3 = td.field_by_tag(3).unwrap().unwrap();
     assert_eq!(
         f3.flags().unwrap().map_key_ftype().unwrap(),
         Some(FieldType::String)
     );
+    let enum_td = view.type_by_name(b"State").unwrap().unwrap().1;
+    assert_eq!(enum_td.enum_value_count().unwrap(), 2);
+    let ev = enum_td.enum_value_by_number(1).unwrap().unwrap();
+    assert_eq!(ev.name_str().unwrap(), "ACTIVE");
+    assert_eq!(
+        enum_td
+            .enum_value_by_name(b"IDLE")
+            .unwrap()
+            .unwrap()
+            .number()
+            .unwrap(),
+        0
+    );
+
+    // Zero-alloc from_wire_into + oneof accessor check
+    let mut flat_out = [0u8; 512];
+    let mut staged = [StagedSlot::Inline(0); 64];
+    let slice_flat = fval::flat::from_wire_into(&wire, &mut flat_out, &mut staged).unwrap();
+    let view2 = SchemaView::from_bytes_validated(slice_flat).unwrap();
+    assert_eq!(view2.type_count().unwrap(), 2);
+
+    let oneof_schema = Schema {
+        root_type: Some(0),
+        version: None,
+        types: vec![TypeDef {
+            name: "OneofMsg".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![],
+            values: vec![],
+            oneofs: vec!["choice".into()],
+        }],
+    };
+    let oneof_flat = oneof_schema.encode_flat().unwrap();
+    let oneof_view = SchemaView::from_bytes_validated(&oneof_flat).unwrap();
+    let oneof_td = oneof_view.type_at(0).unwrap();
+    assert_eq!(oneof_td.oneof_count().unwrap(), 1);
+    assert_eq!(oneof_td.oneof_at(0).unwrap(), b"choice");
 }
 
 #[test]
@@ -1101,11 +1144,38 @@ fn conformance_profiles_normal_vs_distinguished_nan_and_duplicates() {
     assert_eq!(f64_flat.validate_canonical(), Err(Error::Invalid));
 
     // 2. Duplicate keys in TAGGED / MAP / SET:
-    // Normal streaming validation & unsorted Part 2 conversion skip O(N log N) dup checks,
-    // while Distinguished validation, sort_in_place, and hash indexing all reject them.
+    // Normal lookups use last-wins and streaming validation / unsorted Part 2 skip O(N log N)
+    // dup checks, while Distinguished validation, sort_in_place, and hash indexing reject them.
     let dup_tagged = [0xF4, 0x01, 0x0A, 0x01, 0x0B, 0xFF];
     let dup_map = [0xF3, 0x81, b'a', 0x01, 0x81, b'a', 0x02, 0xFF];
+    let dup_map_int = [0xF3, 0x01, 0x0A, 0x01, 0x14, 0xFF];
     let dup_set = [0xF2, 0x05, 0x05, 0xFF];
+
+    // Normal last-wins verification across Wire Decoder, compat, Flat, and unindexed IndexedWire.
+    assert_eq!(compat::get_uint(&dup_tagged, 1).unwrap(), Some(0x0B));
+    assert_eq!(compat::get_uint(&dup_map_int, 1).unwrap(), Some(20));
+    let mut dec_t = Decoder::new(&dup_tagged);
+    dec_t.begin_tagged().unwrap();
+    assert!(dec_t.find_tag(1).unwrap());
+    assert_eq!(dec_t.u64().unwrap(), 0x0B);
+    let flat_t = from_wire_value(&dup_tagged).unwrap();
+    assert_eq!(
+        Flat::from_bytes(&flat_t).unwrap().root().tag(1).unwrap().unwrap().as_u64().unwrap(),
+        0x0B
+    );
+    let flat_m = from_wire_value(&dup_map).unwrap();
+    assert_eq!(
+        Flat::from_bytes(&flat_m).unwrap().root().get_bytes(b"a").unwrap().unwrap().as_u64().unwrap(),
+        2
+    );
+    assert_eq!(
+        wire_index::IndexedWire::unindexed(&dup_tagged).unwrap().root().unwrap().tag(1).unwrap().unwrap().as_u64().unwrap(),
+        0x0B
+    );
+    assert_eq!(
+        wire_index::IndexedWire::unindexed(&dup_map).unwrap().root().unwrap().get_bytes(b"a").unwrap().unwrap().as_u64().unwrap(),
+        2
+    );
 
     for (name, wire, expect_err) in [
         ("tagged", dup_tagged.as_slice(), Error::TagOrder),
@@ -1158,4 +1228,79 @@ fn conformance_profiles_normal_vs_distinguished_nan_and_duplicates() {
             "wire_index must reject {name} duplicate"
         );
     }
+}
+
+#[test]
+fn vec_bomb_16k_rejected_without_stack_overflow() {
+    let bomb = vec![fval::wire::op::VEC; 16 * 1024];
+    assert!(Decoder::new(&bomb).next().is_err());
+    assert!(Decoder::new(&bomb).validate_value().is_err());
+}
+
+#[test]
+fn compat_chunked_map_key_and_invalid_key_regression() {
+    // MAP { chunked("\x01"): 5, 1: 42 }
+    let wire = [0xF3, 0xEB, 0x81, 0x01, 0xFF, 0x05, 0x01, 0x2A, 0xFF];
+    assert_eq!(compat::get_uint(&wire, 1), Ok(Some(42)));
+    let flat_bytes = from_wire_value(&wire).unwrap();
+    let flat = Flat::from_bytes_validated(&flat_bytes).unwrap();
+    assert_eq!(
+        flat.root().get_uint(1).unwrap().unwrap().as_u64().unwrap(),
+        42
+    );
+    // MAP with NONE key must fail InvalidKey in compat::get.
+    assert_eq!(
+        compat::get(&[0xF3, 0xF0, 0x01, 0xFF], 1).err(),
+        Some(Error::InvalidKey)
+    );
+}
+
+#[test]
+fn dag_to_wire_and_schema_decode_flat_enforce_byte_budget() {
+    // Single 20 KiB UTF-8 byte slice shared 20 times in a Schema TypeDef.oneofs DAG:
+    // valid structural Flat (~20 KiB), but expands to ~400 KiB > budget.
+    let mut words: Vec<u32> = vec![0x6161_6161; 5000]; // 20,000 bytes of 'a'
+    // Word 5000..5003: WIDE(SLICE) descriptor -> target=word 0 (rel=5000), len=20000
+    words.push(0); // wide_kind::SLICE
+    words.push(5000);
+    words.push(20_000);
+    // Word 5003..5023: LIST directory of 20 slots all pointing to WIDE at word 5000 (rel=3)
+    for _ in 0..20 {
+        words.push(0xD600_0003);
+    }
+    // Word 5023..5025: TypeDef TAGGED { 5: list_slot } (dir_word=5023, base_word=5023, list at 5003 rel=20)
+    words.push(5);
+    words.push(0xC000_0000 | (20 << 12) | 20);
+    // Word 5025: types LIST directory with 1 TypeDef (base_word=5025, tagged at 5023 rel=2)
+    words.push(0xCC00_0000 | (2 << 12) | 1);
+    // Word 5026..5028: Schema TAGGED { 1: types_list } (base_word=5026, list at 5025 rel=1)
+    words.push(1);
+    words.push(0xC000_0000 | (1 << 12) | 1);
+    // Word 5028: Root TAGGED footer (count=1)
+    words.push(0xCC00_0001);
+
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let flat = Flat::from_bytes_validated(&bytes).unwrap();
+
+    let mut enc = Encoder::to_vec();
+    assert_eq!(flat.to_wire(&mut enc), Err(Error::ItemLimit));
+    assert!(Schema::decode_flat(flat.root()).is_err());
+}
+
+#[test]
+fn sort_in_place_overlapping_dirs_fails_and_leaves_sorted_unset() {
+    // map0 at words[0..4] = {2:10, 1:20}; map1 at words[2..6] = {1:20, 0:30}
+    // Sorting map0 turns words[0..4] into {1:20, 2:10}; sorting map1 then overwrites words[2..4]
+    // with {0:30}, leaving map0 unsorted ({1:20, 0:30}).
+    let words: [u32; 9] = [
+        2, 10, 1, 20, 0, 30,
+        0xC800_0000 | (6 << 12) | 2, // base_word=6, rel=6 -> dir 0, count 2
+        0xC800_0000 | (4 << 12) | 2, // base_word=6, rel=4 -> dir 2, count 2
+        0xC000_0002,                 // root LIST count 2
+    ];
+    let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    Flat::from_bytes_validated(&bytes).unwrap();
+    assert_eq!(flat::sort_in_place(&mut bytes).err(), Some(Error::Invalid));
+    let footer = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+    assert_eq!(footer & flat::ROOT_FLAG_SORTED, 0);
 }

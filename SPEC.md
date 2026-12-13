@@ -69,7 +69,7 @@ Note that the `uint` and `negint` distinction is retained solely for framing and
 1. **Normal (Unsorted / Fast) Profile:**
    - Enforces all **structural and framing rules** (rules 1–7 below): canonical minimal primitive widths, negative bounds (`arg < 2^63`), valid chunked byte sequences (`0xEB`), valid key kinds, `TAGGED` tag range `1..2^29 - 1`, even key/value parity, valid `VEC` strides/bounds, strict `EOM` scoping, and no reserved opcodes, stray `BREAK`, or truncated inputs.
    - Reorderable containers (`TAGGED`, `MAP`, `SET`) **MAY** appear in arbitrary key order. Normal streaming validators and fast unsorted Part 2 builders skip cross-element duplicate tracking in `O(1)` memory / `O(N)` time.
-   - **Duplicate semantics:** Duplicate keys in `TAGGED`, `MAP`, and `SET` are **semantically invalid** in all profiles (never defined as "first-wins" or "last-wins"). Generated field stubs reject duplicate known tags using a per-field `seen` bitmask on decode, and Part 2 canonical sorting or hash-index construction reject duplicates when invoked. Lookup behavior on an unvalidated buffer that contains duplicate keys is unspecified.
+   - **Duplicate semantics (last-wins):** In **Normal** mode, repeated keys/tags in `TAGGED`, `MAP`, and `SET` overwrite earlier entries (**last value wins**, matching Protobuf); decoders and generated stubs do not allocate `seen` sets or reject duplicates. Only **Distinguished** validation (which requires sorted keys and checks `cur > prev` in `O(1)`), canonical sorting, and hash-index construction reject duplicate keys.
    - **Security requirement:** Normal validation alone **MUST NOT** be used as the basis for signature verification, authorization, policy evaluation over untrusted inputs, or untrusted gateway forwarding.
 
 2. **Distinguished (Strict / Canonical) Profile:**
@@ -89,7 +89,7 @@ Note that the `uint` and `negint` distinction is retained solely for framing and
 3. **Chunked bytes (`0xEB`):** Every chunk MUST be a definite-length byte slice (`0x80..0xCF` or `0xE8..0xEA`); nested `0xEB` and non-byte items MUST be rejected (Normal). Chunked bytes are forbidden altogether in Distinguished form.
 4. **`TAGGED` range (`0xF4`) (Normal & Distinguished):** Every key MUST be an unsigned int in **`1..2^29 - 1`** (`tag == 0` invalid). In Distinguished validation, tags MUST also be strictly ascending (`tag > prev_tag`).
 5. **`MAP` / `SET` keys (Normal & Distinguished):** Allowed keys/elements are integers (`uint`/`negint`), definite raw bytes (or chunked bytes in Normal streaming), and booleans (`FALSE`/`TRUE`); floats (`F32`/`F64`), `NONE`, and containers MUST be rejected as keys or set elements (avoiding `NaN`/`-0.0` equality traps). Because integers, bytes, and booleans are distinct primitive kinds, `1`, `"\x01"`, and `true` never collide. In Distinguished validation, chunked keys are forbidden and keys MUST be strictly ascending and duplicate-free (`Neg < Uint < Bytes < Bool`).
-6. **`VEC` (`0xF5`) (Normal & Distinguished):** `stride > 0`, and `stride × count` MUST NOT overflow or exceed the remaining buffer. Alignment is handled by Part 2 (`fval4`), not wire padding.
+6. **`VEC` (`0xF5`) (Normal & Distinguished):** `1 <= stride <= 2^32 - 1` and `0 <= count <= 2^32 - 1` (each encoded as an unsigned int header), and `stride × count` MUST NOT overflow or exceed the remaining buffer. Alignment is handled by Part 2 (`fval4`), not wire padding.
 7. **`EOM` (`0xFE`) scoping (Normal; forbidden in Distinguished):** Valid only to terminate a whole message at root under root-message validation; MUST be rejected inside embedded/standalone subtree values so an inner payload cannot smuggle premature termination of an outer message. When skipping a nested container inside a root message, `0xFE` is left unconsumed so enclosing containers also terminate cleanly.
 8. **Canonical quiet `NaN` & sorted uniqueness (Distinguished):** Distinguished validators reject `0xEB`, `0xFE`, non-canonical `NaN` payloads, unsorted keys, and duplicate keys across `TAGGED`, `MAP`, and `SET`.
 9. **Implicit root `LIST`:** When message length is framed out of band (packet, record, buffer), an implicit root `LIST` omits the leading `0xF1` and trailing `0xFF`, starting directly at item 0 (tag 1). A top-level sparse `TAGGED` or `MAP` record simply starts with `0xF4` or `0xF3` and ends with `0xFF` `BREAK` (or `0xFE` `EOM`).
@@ -113,6 +113,7 @@ Detached Wire Index Block (4-byte-aligned u32 LE words; wire slice stays unmodif
   - `0` = EMPTY, `1..=65535` = `rel_byte_off = entry_off - container_off`.
   - Uses a 1-byte canonical first-byte header pre-filter (`wire[entry_off] == expected_first_byte`) before decoding keys.
   - Containers whose last entry starts `> 65535 B` past `container_off` (or `count > 65535`) are skipped during index construction and transparently fall back to linear scan, while smaller nested/sibling containers are still indexed.
+  - **`WIRE_HASH_U16` prerequisites:** Single-root wire stream only (`index_off` stores one root directory offset; nested/single-root containers must use definite-length keys when indexed — chunked byte keys are excluded).
 - **Transparent access:** Indexed and unindexed wire readers expose one uniform zero-copy lookup and path-navigation interface whether a detached Wire Index Block is attached or not.
 - **Hashing & key rules:** Uses 32-bit Murmur3-x86-32 with domain separation (`seed + kind_tag * 0x9e37_79b9` for `1=Neg(i64 LE)`, `2=Uint(u64 LE)`, `3=Bytes(raw)`, `4=Bool([0|1])`; `TAGGED` tags `1..2^29 - 1` hash in the `Uint` domain). Chunked-byte keys (`0xEB`), invalid key kinds, and duplicate keys/tags MUST be rejected during index construction and full index validation.
 - **Zero-heap construction & verification:** Index construction runs in two non-recursive iterative passes (`K = 0` produces a valid 16-byte header/trailer that falls back to linear scan). Full verification walks the wire buffer iteratively, matching every `container_off` in lockstep and proving exact bijection between container entries and non-empty hash buckets (guaranteeing the index cannot hide or spoof entries).
@@ -337,13 +338,13 @@ message FieldMeta {
 - `PACKED` (`0x0002`) -> Part 1 `VEC` (`0xF5`) / Part 2 `VEC` (`ext 0x5`).
 - In expression evaluators and scripting languages, `TAGGED` and `LIST` tuples are addressed identically via field tag `1..2^29 - 1`.
 
-**`FieldDef.flags` bitmask:** `0x0001` `REPEATED`, `0x0002` `PACKED`, `0x0004` `SET`, `0x0008` `MAP`, `0x0010` `REQUIRED`, `0x0020` `BIT64`, `0x0040` `JSON_NUM_ENUM`, `0x0F00` `KEY_FTYPE` (4-bit `FieldType` of `MAP` keys).
+**`FieldDef.flags` bitmask:** `0x0001` `REPEATED`, `0x0002` `PACKED`, `0x0004` `SET`, `0x0008` `MAP`, `0x0010` `REQUIRED`, `0x0020` `BIT64`, `0x0040` `JSON_NUM_ENUM`, `0x0F00` `KEY_FTYPE` (4-bit `FieldType` of `MAP` keys), `0x1000` `KEY_BIT64` (64-bit integer `MAP` key width).
 
 ### 3.2 2-Way Schema Conversion Matrix
 
 | `ftype` | Name | `fval` (Part 1 / Part 2) | JSON | Protobuf (Wire Type) | CBOR (RFC 8949) |
 |---:|---|---|---|---|---|
-| `0` | `BOOL` | `0xF9`/`0xFA` (`FALSE`/`TRUE`, encoders MUST NOT emit `0`/`1`) | `false` / `true` | `bool` (varint `0`/`1`) | `major 7` (`0xF4`/`0xF5`) |
+| `0` | `BOOL` | `0xF9`/`0xFA` (`FALSE`/`TRUE`; encoders MUST NOT emit `0`/`1`, while `compat::get_bool` keeps legacy `0`/`1` uint compat) | `false` / `true` | `bool` (varint `0`/`1`) | `major 7` (`0xF4`/`0xF5`) |
 | `1` | `INT` | `uint` / `negint` | number *(or string if `BIT64` > `2^53`)* | `int32` / `int64` (varint, `0`) | `major 0` / `major 1` |
 | `2` | `SINT` | `uint` / `negint` | number *(or string if `BIT64`)* | `sint32` / `sint64` (zigzag varint, `0`) | `major 0` / `major 1` |
 | `3` | `UINT` | `uint` | number *(or string if `BIT64`)* | `uint32` / `uint64` (varint, `0`) | `major 0` |
@@ -408,9 +409,9 @@ Conformant implementations MUST pass the following round-trip and rejection vect
 | Bad chunked bytes | **Normal & Distinguished** | `EB EB 81 61 FF FF`, `EB 01 FF`, `EB 81 61` | Nested `0xEB`, non-bytes chunk, or missing `0xFF` |
 | Any chunked bytes (`0xEB`) | **Distinguished only** | `EB 82 68 69 81 21 FF` | Distinguished requires definite length only |
 | Invalid `TAGGED` key | **Normal & Distinguished** | `F4 00 01 FF`, `F4 E2 00 00 00 20 01 FF`, `F4 81 61 01 FF` | `tag == 0`, `tag == 2^29`, or non-uint key |
-| Unsorted / duplicate `TAGGED` | **Distinguished** *(+ generated stubs via `seen` bitmask, sort, and index build)* | `F4 02 0A 01 0B FF`, `F4 01 0A 01 0B FF` | Descending or duplicate tag (duplicates are semantically invalid; Normal scanners skip tracking for speed) |
+| Unsorted / duplicate `TAGGED` | **Distinguished only** *(+ sort and index build)* | `F4 02 0A 01 0B FF`, `F4 01 0A 01 0B FF` | Descending or duplicate tag (Normal lookups use last-wins) |
 | Invalid `MAP` / `SET` key | **Normal & Distinguished** | `F3 F7 00 00 80 3F 01 FF`, `F3 F0 01 FF`, `F3 F1 FF 01 FF`, `F3 01 FF` | Float/`NONE`/container key, or odd key without value |
-| Unsorted / duplicate `MAP` / `SET` | **Distinguished** *(+ sort and index build)* | `F3 02 00 01 00 FF`, `F3 81 61 01 81 61 02 FF`, `F2 01 01 FF` | Unsorted or duplicate key (duplicates are semantically invalid; Normal scanners skip tracking for speed) |
+| Unsorted / duplicate `MAP` / `SET` | **Distinguished only** *(+ sort and index build)* | `F3 02 00 01 00 FF`, `F3 81 61 01 81 61 02 FF`, `F2 01 01 FF` | Unsorted or duplicate key (Normal `MAP` lookups use last-wins) |
 | Invalid `VEC` | **Normal & Distinguished** | `F5 00 03`, `F5 E2 00 00 01 00 E2 00 00 01 00`, `F5 04 02 01 02 03` | `stride == 0`, `stride × count` overflow, or truncated payload |
 | Stray / reserved / truncated / embedded `EOM` | **Normal & Distinguished** | `FF` at root, `F1 07 FE` (standalone value), `F4 01 F1 07 FE 05 2A` at root, `EC`, `F6`, `FB`, `FD`, `E1 01`, `F7 00 00`, `F4 01 02` | Extra `BREAK`, embedded `EOM` smuggling or trailing bytes after `EOM`, reserved opcode, truncated payload or open container |
 | Root `EOM` (`0xFE`) | **Distinguished only** | `F4 01 F1 02 03 FE` | Distinguished requires explicit `0xFF` `BREAK` closures |

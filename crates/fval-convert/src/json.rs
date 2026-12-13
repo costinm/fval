@@ -11,12 +11,32 @@ use crate::{ConvertError, Result, b64_decode, b64_encode, get_type, packed_strid
 /// Convert an untyped JSON [`Value`] into a Part 2 `Flat` buffer.
 pub fn from_json(value: &Value) -> Result<Vec<u8>> {
     let mut b = Builder::new_vec();
-    push_untyped_json(&mut b, value)?;
+    push_untyped_json(&mut b, value, 0)?;
     Ok(b.finish_vec()?)
 }
 
 /// Convert a Part 2 `Val` into an untyped JSON [`Value`].
 pub fn to_json(val: Val<'_>) -> Result<Value> {
+    let mut visited = 0usize;
+    to_json_inner(val, 0, &mut visited)
+}
+
+#[inline]
+fn charge_json_node(depth: usize, visited: &mut usize) -> Result<()> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
+    *visited = visited
+        .checked_add(1)
+        .ok_or(ConvertError::Fval(fval::Error::ItemLimit))?;
+    if *visited > fval::DEFAULT_MAX_ITEMS {
+        return Err(ConvertError::Fval(fval::Error::ItemLimit));
+    }
+    Ok(())
+}
+
+fn to_json_inner(val: Val<'_>, depth: usize, visited: &mut usize) -> Result<Value> {
+    charge_json_node(depth, visited)?;
     match val.kind()? {
         Kind::None => Ok(Value::Null),
         Kind::Bool => Ok(Value::Bool(val.as_bool()?)),
@@ -45,7 +65,7 @@ pub fn to_json(val: Val<'_>) -> Result<Value> {
             let n = val.len()?;
             let mut arr = Vec::with_capacity(n);
             for i in 0..n {
-                arr.push(to_json(val.at(i)?)?);
+                arr.push(to_json_inner(val.at(i)?, depth + 1, visited)?);
             }
             Ok(Value::Array(arr))
         }
@@ -83,7 +103,7 @@ pub fn to_json(val: Val<'_>) -> Result<Value> {
                     Kind::Bool => if k.as_bool()? { "true" } else { "false" }.to_owned(),
                     _ => return Err(ConvertError::Fval(fval::Error::InvalidKey)),
                 };
-                obj.insert(key, to_json(v)?);
+                obj.insert(key, to_json_inner(v, depth + 1, visited)?);
             }
             Ok(Value::Object(obj))
         }
@@ -93,7 +113,7 @@ pub fn to_json(val: Val<'_>) -> Result<Value> {
             for i in 0..n {
                 let (k, v) = val.pair_at(i)?;
                 let tag = k.as_u64()?;
-                obj.insert(format!("@{tag}"), to_json(v)?);
+                obj.insert(format!("@{tag}"), to_json_inner(v, depth + 1, visited)?);
             }
             Ok(Value::Object(obj))
         }
@@ -104,7 +124,11 @@ pub fn to_json(val: Val<'_>) -> Result<Value> {
 fn push_untyped_json(
     b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
     value: &Value,
+    depth: usize,
 ) -> Result<()> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
     match value {
         Value::Null => Ok(b.none()?),
         Value::Bool(v) => Ok(b.bool(*v)?),
@@ -123,7 +147,7 @@ fn push_untyped_json(
         Value::Array(arr) => {
             b.begin_list()?;
             for item in arr {
-                push_untyped_json(b, item)?;
+                push_untyped_json(b, item, depth + 1)?;
             }
             Ok(b.end()?)
         }
@@ -131,7 +155,7 @@ fn push_untyped_json(
             b.begin_map()?;
             for (k, v) in map {
                 b.bytes(k.as_bytes())?;
-                push_untyped_json(b, v)?;
+                push_untyped_json(b, v, depth + 1)?;
             }
             Ok(b.end()?)
         }
@@ -142,14 +166,16 @@ fn push_untyped_json(
 /// emitting the distinguished container form (`TYPE_TAGGED` -> `TAGGED`, `TYPE_TUPLE` -> dense `LIST`).
 pub fn from_json_with_schema(schema: &Schema, type_idx: u32, value: &Value) -> Result<Vec<u8>> {
     let mut b = Builder::new_vec();
-    encode_message_json(schema, type_idx, value, &mut b)?;
+    encode_message_json(schema, type_idx, value, &mut b, 0)?;
     Ok(b.finish_vec()?)
 }
 
 /// Convert a Part 2 `Flat` buffer into a JSON object using `schema` and `type_idx`.
 pub fn to_json_with_schema(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Value> {
     let flat = Flat::from_bytes(flat_bytes)?;
-    decode_message_json(schema, type_idx, flat.root())
+    flat.validate_all()?;
+    let mut visited = 0usize;
+    decode_message_json(schema, type_idx, flat.root(), 0, &mut visited)
 }
 
 fn json_field_name(f: &FieldDef) -> &str {
@@ -164,7 +190,11 @@ fn encode_message_json(
     type_idx: u32,
     value: &Value,
     b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    depth: usize,
 ) -> Result<()> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
     let td = get_type(schema, type_idx)?;
     if td.kind == TypeKind::Enum {
         return encode_enum_json(td, value, b);
@@ -195,7 +225,7 @@ fn encode_message_json(
             b.begin_tagged()?;
             for (tag, (f, v)) in by_tag {
                 b.u64(tag as u64)?;
-                encode_field_json(schema, f, v, b)?;
+                encode_field_json(schema, f, v, b, depth + 1)?;
             }
             Ok(b.end()?)
         }
@@ -204,7 +234,7 @@ fn encode_message_json(
             if let Some(&max_tag) = by_tag.keys().next_back() {
                 for tag in 1..=max_tag {
                     if let Some((f, v)) = by_tag.get(&tag) {
-                        encode_field_json(schema, f, v, b)?;
+                        encode_field_json(schema, f, v, b, depth + 1)?;
                     } else {
                         b.none()?;
                     }
@@ -216,24 +246,46 @@ fn encode_message_json(
     }
 }
 
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+enum ParsedMapKey {
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    Bytes(Vec<u8>),
+}
+
 fn encode_field_json(
     schema: &Schema,
     f: &FieldDef,
     value: &Value,
     b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    depth: usize,
 ) -> Result<()> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
     if f.flags.has(FieldFlags::MAP) {
         let key_ft = f
             .flags
             .map_key_ftype()?
             .ok_or_else(|| ConvertError::Schema("MAP flag missing key_ftype".into()))?;
+        let key_bit64 = f.flags.has(FieldFlags::KEY_BIT64);
         let obj = value
             .as_object()
             .ok_or_else(|| ConvertError::Json(format!("expected object for map {}", f.name)))?;
-        b.begin_map()?;
+        let mut dedup: Vec<(ParsedMapKey, &Value)> = Vec::with_capacity(obj.len());
         for (k, v) in obj {
-            encode_map_key_str(key_ft, k, b)?;
-            encode_scalar_json(schema, f, v, b)?;
+            let parsed = parse_map_key_str(key_ft, key_bit64, k)?;
+            if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == parsed) {
+                slot.1 = v;
+            } else {
+                dedup.push((parsed, v));
+            }
+        }
+        b.begin_map()?;
+        for (parsed, v) in dedup {
+            push_parsed_map_key(&parsed, b)?;
+            encode_scalar_json(schema, f, v, b, depth)?;
         }
         return Ok(b.end()?);
     }
@@ -255,7 +307,7 @@ fn encode_field_json(
             .ok_or_else(|| ConvertError::Json(format!("expected array for set {}", f.name)))?;
         b.begin_set()?;
         for item in arr {
-            encode_scalar_json(schema, f, item, b)?;
+            encode_scalar_json(schema, f, item, b, depth)?;
         }
         return Ok(b.end()?);
     }
@@ -265,41 +317,61 @@ fn encode_field_json(
             .ok_or_else(|| ConvertError::Json(format!("expected array for repeated {}", f.name)))?;
         b.begin_list()?;
         for item in arr {
-            encode_scalar_json(schema, f, item, b)?;
+            encode_scalar_json(schema, f, item, b, depth)?;
         }
         return Ok(b.end()?);
     }
-    encode_scalar_json(schema, f, value, b)
+    encode_scalar_json(schema, f, value, b, depth)
 }
 
-fn encode_map_key_str(
-    key_ft: FieldType,
-    k: &str,
-    b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
-) -> Result<()> {
+fn parse_map_key_str(key_ft: FieldType, key_bit64: bool, k: &str) -> Result<ParsedMapKey> {
     match key_ft {
-        FieldType::String => Ok(b.bytes(k.as_bytes())?),
-        FieldType::Bytes => Ok(b.bytes(&b64_decode(k)?)?),
+        FieldType::String => Ok(ParsedMapKey::Bytes(k.as_bytes().to_vec())),
+        FieldType::Bytes => Ok(ParsedMapKey::Bytes(b64_decode(k)?)),
         FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 => {
             let v: i64 = k
                 .parse()
                 .map_err(|_| ConvertError::Json(format!("invalid int map key: {k}")))?;
-            Ok(b.i64(v)?)
+            if !key_bit64
+                && matches!(key_ft, FieldType::Int | FieldType::Sint | FieldType::Sfixed32)
+                && i32::try_from(v).is_err()
+            {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(ParsedMapKey::I64(v))
         }
         FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => {
             let v: u64 = k
                 .parse()
                 .map_err(|_| ConvertError::Json(format!("invalid uint map key: {k}")))?;
-            Ok(b.u64(v)?)
+            if !key_bit64
+                && matches!(key_ft, FieldType::Uint | FieldType::Fixed32)
+                && u32::try_from(v).is_err()
+            {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(ParsedMapKey::U64(v))
         }
         FieldType::Bool => match k {
-            "true" | "1" => Ok(b.bool(true)?),
-            "false" | "0" => Ok(b.bool(false)?),
+            "true" | "1" => Ok(ParsedMapKey::Bool(true)),
+            "false" | "0" => Ok(ParsedMapKey::Bool(false)),
             _ => Err(ConvertError::Json(format!("invalid bool map key: {k}"))),
         },
         _ => Err(ConvertError::Schema(format!(
             "unsupported map key type {key_ft:?}"
         ))),
+    }
+}
+
+fn push_parsed_map_key(
+    key: &ParsedMapKey,
+    b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+) -> Result<()> {
+    match key {
+        ParsedMapKey::Bool(v) => Ok(b.bool(*v)?),
+        ParsedMapKey::I64(v) => Ok(b.i64(*v)?),
+        ParsedMapKey::U64(v) => Ok(b.u64(*v)?),
+        ParsedMapKey::Bytes(v) => Ok(b.bytes(v)?),
     }
 }
 
@@ -330,6 +402,7 @@ fn encode_scalar_json(
     f: &FieldDef,
     value: &Value,
     b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+    depth: usize,
 ) -> Result<()> {
     match f.ftype {
         FieldType::Bool => {
@@ -373,7 +446,7 @@ fn encode_scalar_json(
             let target = f
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("field {} missing target type", f.name)))?;
-            encode_message_json(schema, target, value, b)
+            encode_message_json(schema, target, value, b, depth)
         }
         FieldType::Enum => {
             let target = f
@@ -382,7 +455,7 @@ fn encode_scalar_json(
             let td = get_type(schema, target)?;
             encode_enum_json(td, value, b)
         }
-        FieldType::Any => push_untyped_json(b, value),
+        FieldType::Any => push_untyped_json(b, value, depth),
     }
 }
 
@@ -466,7 +539,14 @@ fn push_packed_elem_json(
     Ok(())
 }
 
-fn decode_message_json(schema: &Schema, type_idx: u32, val: Val<'_>) -> Result<Value> {
+fn decode_message_json(
+    schema: &Schema,
+    type_idx: u32,
+    val: Val<'_>,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<Value> {
+    charge_json_node(depth, visited)?;
     let td = get_type(schema, type_idx)?;
     if td.kind == TypeKind::Enum {
         return decode_enum_json(td, FieldFlags::NONE, val);
@@ -474,14 +554,23 @@ fn decode_message_json(schema: &Schema, type_idx: u32, val: Val<'_>) -> Result<V
     let mut obj = Map::new();
     for f in &td.fields {
         if let Some(fv) = val.tag(f.tag)? {
-            let jv = decode_field_json(schema, f, fv)?;
+            let jv = decode_field_json(schema, f, fv, depth + 1, visited)?;
             obj.insert(json_field_name(f).to_owned(), jv);
         }
     }
     Ok(Value::Object(obj))
 }
 
-fn decode_field_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Value> {
+fn decode_field_json(
+    schema: &Schema,
+    f: &FieldDef,
+    val: Val<'_>,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<Value> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
     if f.flags.has(FieldFlags::MAP) {
         let key_ft = f
             .flags
@@ -511,7 +600,7 @@ fn decode_field_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Valu
                 }
                 _ => return Err(ConvertError::Schema("unsupported map key type".into())),
             };
-            obj.insert(ks, decode_scalar_json(schema, f, v)?);
+            obj.insert(ks, decode_scalar_json(schema, f, v, depth, visited)?);
         }
         return Ok(Value::Object(obj));
     }
@@ -535,11 +624,11 @@ fn decode_field_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Valu
         let n = val.len()?;
         let mut arr = Vec::with_capacity(n);
         for i in 0..n {
-            arr.push(decode_scalar_json(schema, f, val.at(i)?)?);
+            arr.push(decode_scalar_json(schema, f, val.at(i)?, depth, visited)?);
         }
         return Ok(Value::Array(arr));
     }
-    decode_scalar_json(schema, f, val)
+    decode_scalar_json(schema, f, val, depth, visited)
 }
 
 fn int64_to_json(v: i64, bit64: bool) -> Value {
@@ -560,7 +649,13 @@ fn uint64_to_json(v: u64, bit64: bool) -> Value {
     }
 }
 
-fn decode_scalar_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Value> {
+fn decode_scalar_json(
+    schema: &Schema,
+    f: &FieldDef,
+    val: Val<'_>,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<Value> {
     let bit64 = f.flags.has(FieldFlags::BIT64)
         || matches!(f.ftype, FieldType::Fixed64 | FieldType::Sfixed64);
     match f.ftype {
@@ -594,7 +689,7 @@ fn decode_scalar_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Val
             let target = f
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
-            decode_message_json(schema, target, val)
+            decode_message_json(schema, target, val, depth, visited)
         }
         FieldType::Enum => {
             let target = f
@@ -603,7 +698,7 @@ fn decode_scalar_json(schema: &Schema, f: &FieldDef, val: Val<'_>) -> Result<Val
             let td = get_type(schema, target)?;
             decode_enum_json(td, f.flags, val)
         }
-        FieldType::Any => to_json(val),
+        FieldType::Any => to_json_inner(val, depth, visited),
     }
 }
 

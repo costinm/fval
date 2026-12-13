@@ -133,3 +133,57 @@ fn service_zero_expression_depth_reports_depth() {
     );
     assert_eq!(result, Err(micro_cel::Code::Depth));
 }
+
+#[test]
+fn plain_wire_map_and_tagged_key_validation_and_lookup() {
+    // MAP with NONE key rejected cleanly.
+    assert!(micro_cel::validate_data(&[op::MAP, op::NONE, 1, op::BREAK], 8).is_err());
+
+    // TAGGED with invalid keys (0, -1, bytes "k") rejected by validate_data.
+    assert!(micro_cel::validate_data(&[op::TAGGED, 0x00, 1, op::BREAK], 8).is_err());
+    assert!(micro_cel::validate_data(&[op::TAGGED, 0xD0, 1, op::BREAK], 8).is_err());
+    assert!(micro_cel::validate_data(&[op::TAGGED, 0x81, b'k', 1, op::BREAK], 8).is_err());
+
+    // Plain-wire TAGGED lookup must NOT match a bytes key ("k") against numeric tags.
+    let expr = translate("x[\"k\"]", &Schema::parse("x=1").unwrap()).unwrap();
+    let ctx = [op::TAGGED, 1, op::TAGGED, 1, 42, op::BREAK, op::BREAK];
+    let mut scratch = [0; 4096];
+    let mut out = [0; 64];
+    let err = eval(&expr, &ctx, &mut scratch, &mut out, Limits::default(), &mut NoInvoke).unwrap_err();
+    assert_eq!(err, micro_cel::Code::NotFound);
+}
+
+#[test]
+fn work_budget_stops_large_map_equality_dos() {
+    let mut ctx = vec![op::TAGGED];
+    let pad = "x".repeat(30);
+    for tag in [1u64, 2] {
+        ctx.push(tag as u8);
+        ctx.push(op::MAP);
+        for k in 0..120u16 {
+            let i = if tag == 1 { k } else { 119 - k };
+            let key = format!("k{i:03}_{pad}");
+            ctx.push(0x80 + key.len() as u8);
+            ctx.extend_from_slice(key.as_bytes());
+            ctx.push(0);
+        }
+        ctx.push(op::BREAK);
+    }
+    ctx.push(op::BREAK);
+    assert!(ctx.len() > 8000 && ctx.len() < 16_384);
+
+    let chain = std::iter::repeat_n("x == y", 10).collect::<Vec<_>>().join(" && ");
+    let expr = translate(&chain, &Schema::parse("x=1\ny=2").unwrap()).unwrap();
+    let mut scratch = vec![0; 16 * 1024];
+    let mut out = [0; 64];
+    let err = eval(
+        &expr,
+        &ctx,
+        &mut scratch,
+        &mut out,
+        Limits::default(),
+        &mut NoInvoke,
+    )
+    .unwrap_err();
+    assert_eq!(err, micro_cel::Code::Nodes);
+}

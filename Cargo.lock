@@ -70,6 +70,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "frpc"
+version = "0.1.0"
+dependencies = [
+ "fval",
+ "serde",
+]
+
+[[package]]
 name = "fval"
 version = "0.1.0"
 
@@ -89,7 +97,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fval",
+ "fval-convert",
  "fval-schema",
+ "prost",
+ "prost-types",
+ "protox-parse",
  "serde_json",
  "tempfile",
 ]
@@ -100,10 +112,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fval",
- "fval-convert",
- "prost",
- "prost-types",
- "protox-parse",
  "serde_json",
  "tempfile",
 ]
@@ -204,6 +212,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "micro-cel"
 version = "0.1.0"
 dependencies = [
+ "frpc",
  "fval",
  "serde",
  "tokio",

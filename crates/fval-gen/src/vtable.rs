@@ -375,7 +375,7 @@ pub fn generate(api: &Value, tool: &str) -> Result<(String, String)> {
                 let f = format!("{}_{mname}", ident(name));
                 let sig: Vec<String> = m["x-c"]["params"].as_array().unwrap_or(&empty).iter().map(|p| {
                     let n = p["name"].as_str().unwrap_or_default();
-                    format!("{}: {}", if n == "type" { "r#type" } else { n }, p["type"].as_str().unwrap_or_default())
+                    format!("{}: {}", crate::c_struct::safe_rust_ident(n), p["type"].as_str().unwrap_or_default())
                 }).collect();
                 shims.push_str(&format!("shim!({f}, {handle}, {idx}, ({}));\n", sig.join(", ")));
                 fields.push(format!("{mname}: Some({f})"));

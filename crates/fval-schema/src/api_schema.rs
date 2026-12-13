@@ -14,8 +14,31 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail};
 use fval::flat::{Flat, Kind as FlatKind, Val as FlatVal};
 use fval::wire::Encoder;
-use fval_convert::b64_encode;
 use serde_json::{Map, Value, json};
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 pub const SCHEMA_FORMAT: &str = "fval-schema/1";
 
@@ -63,6 +86,7 @@ impl TypeKind {
 pub enum MapKeyKind {
     String = 1,
     Int = 2,
+    Bool = 3,
 }
 
 impl MapKeyKind {
@@ -70,6 +94,7 @@ impl MapKeyKind {
         match v {
             1 => Ok(Self::String),
             2 => Ok(Self::Int),
+            3 => Ok(Self::Bool),
             _ => bail!("invalid schema MapKeyKind {v}"),
         }
     }
@@ -78,6 +103,7 @@ impl MapKeyKind {
         match s {
             "string" => Ok(Self::String),
             "int" => Ok(Self::Int),
+            "bool" => Ok(Self::Bool),
             _ => bail!("invalid schema MapKeyKind {s:?}"),
         }
     }
@@ -86,6 +112,7 @@ impl MapKeyKind {
         match self {
             Self::String => "string",
             Self::Int => "int",
+            Self::Bool => "bool",
         }
     }
 }
@@ -433,57 +460,113 @@ impl SchemaDoc {
         Self::decode_fval(bytes)
     }
 
-    /// Export this canonical [`SchemaDoc`] to RFC 8949 CBOR via `fval-convert`.
-    pub fn encode_rfc_cbor(&self) -> Result<Vec<u8>> {
-        let fval_bytes = self.encode_fval()?;
-        let flat = Flat::from_bytes(&fval_bytes).map_err(map_wire_err)?;
-        fval_convert::cbor::to_cbor(flat.root()).map_err(|e| anyhow!("encode RFC CBOR schema: {e}"))
-    }
-
-    /// Decode an RFC 8949 CBOR-encoded schema document via `fval-convert`.
-    pub fn decode_rfc_cbor(bytes: &[u8]) -> Result<Self> {
-        let fval_bytes =
-            fval_convert::cbor::from_cbor(bytes).map_err(|e| anyhow!("decode RFC CBOR schema: {e}"))?;
-        Self::decode_fval(&fval_bytes)
-    }
-
-    /// Export this [`SchemaDoc`] as `syntax = "proto3";` source with typed `(fval.*)` options.
-    pub fn to_proto(&self) -> String {
-        crate::proto_export::schema_doc_to_proto(self)
-    }
-
-    /// Export this [`SchemaDoc`] as a binary Protobuf `google.protobuf.FileDescriptorSet`.
-    pub fn to_proto_descriptor_set(&self, file_name: &str) -> Result<Vec<u8>> {
-        crate::proto_binary::schema_doc_to_descriptor_set(self, file_name)
-    }
-
-    /// Parse a `.proto` source file (pure Rust via `protox-parse`, no `protoc`) into a [`SchemaDoc`].
-    pub fn from_proto(file_name: &str, source: &str) -> Result<Self> {
-        crate::proto_import::schema_doc_from_proto(file_name, source, None)
-    }
-
-    /// Decode a binary Protobuf `google.protobuf.FileDescriptorSet` into a [`SchemaDoc`].
-    pub fn from_proto_descriptor_set(bytes: &[u8], component_override: Option<&str>) -> Result<Self> {
-        crate::proto_import::schema_doc_from_descriptor_set(bytes, component_override)
+    /// Return a doc-stripped copy suitable for minimal/runtime catalogs (no comments, summaries,
+    /// UI hints, or max-length documentation strings).
+    pub fn strip_docs(&self) -> Self {
+        let mut out = self.clone();
+        out.options.clear();
+        for c in &mut out.components {
+            c.doc = None;
+            c.options.clear();
+        }
+        for t in &mut out.types {
+            t.doc = None;
+            t.options.clear();
+            for f in &mut t.fields {
+                f.description = None;
+                f.max = None;
+                f.options.clear();
+            }
+            for ev in &mut t.values {
+                ev.description = None;
+                ev.options.clear();
+            }
+        }
+        for m in &mut out.methods {
+            m.summary.clear();
+            m.doc = None;
+            m.errors.clear();
+            m.options.clear();
+            for f in &mut m.request.fields {
+                f.description = None;
+                f.max = None;
+                f.options.clear();
+            }
+            for f in &mut m.response.fields {
+                f.description = None;
+                f.max = None;
+                f.options.clear();
+            }
+        }
+        out
     }
 
     /// Project this [`SchemaDoc`] into a compact [`fval::schema::Schema`] for 2-way
     /// JSON / Protobuf / CBOR wire translation via `fval-convert`.
     pub fn to_fval_schema(&self, root_type: Option<&str>) -> Result<fval::schema::Schema> {
+        self.project_fval_schema(root_type, false)
+    }
+
+    /// Project a stripped-down minimal [`fval::schema::Schema`] (tags -> atoms + wire/map/enum/oneof
+    /// metadata only, zero docs/UI metadata, including any inline method request/response shapes).
+    pub fn to_minimal_fval_schema(&self, root_type: Option<&str>) -> Result<fval::schema::Schema> {
+        self.project_fval_schema(root_type, true)
+    }
+
+    fn project_fval_schema(
+        &self,
+        root_type: Option<&str>,
+        include_inline_methods: bool,
+    ) -> Result<fval::schema::Schema> {
         use fval::schema::{
             EnumVal as FvEnumVal, FieldDef as FvFieldDef, FieldFlags as FvFieldFlags,
             FieldMeta as FvFieldMeta, FieldType as FvFieldType, Schema as FvSchema,
             TypeDef as FvTypeDef, TypeKind as FvTypeKind,
         };
 
+        let mut source_types: Vec<TypeDef> = self.types.clone();
+        if include_inline_methods {
+            let existing: HashSet<String> = source_types.iter().map(|t| t.name.clone()).collect();
+            for m in &self.methods {
+                let comp = pascal_comp(&m.component);
+                let meth = pascal_comp(&m.method);
+                if m.request.type_ref.is_none() && !m.request.fields.is_empty() {
+                    let req_name = format!("{comp}{meth}Request");
+                    if !existing.contains(&req_name)
+                        && !source_types.iter().any(|t| t.name == req_name)
+                    {
+                        source_types.push(TypeDef {
+                            kind: TypeKind::Record,
+                            name: req_name,
+                            fields: m.request.fields.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                if m.response.type_ref.is_none() && !m.response.fields.is_empty() {
+                    let resp_name = format!("{comp}{meth}Response");
+                    if !existing.contains(&resp_name)
+                        && !source_types.iter().any(|t| t.name == resp_name)
+                    {
+                        source_types.push(TypeDef {
+                            kind: TypeKind::Record,
+                            name: resp_name,
+                            fields: m.response.fields.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+
         let mut type_index: BTreeMap<&str, (u32, TypeKind)> = BTreeMap::new();
-        for (i, ty) in self.types.iter().enumerate() {
+        for (i, ty) in source_types.iter().enumerate() {
             let idx = u32::try_from(i).context("schema type count exceeds u32")?;
             type_index.insert(ty.name.as_str(), (idx, ty.kind));
         }
 
-        let mut out_types = Vec::with_capacity(self.types.len());
-        for ty in &self.types {
+        let mut out_types = Vec::with_capacity(source_types.len());
+        for ty in &source_types {
             let kind = match ty.kind {
                 TypeKind::Record => FvTypeKind::Tagged,
                 TypeKind::Row => FvTypeKind::Tuple,
@@ -494,7 +577,7 @@ impl SchemaDoc {
             for f in &ty.fields {
                 let proto_opts = f.options.get("proto").and_then(Value::as_object);
                 let (ftype, mut flags, target) =
-                    map_field_to_fval(&f.field_type, proto_opts, &type_index);
+                    map_field_to_fval(&ty.name, &f.name, &f.field_type, proto_opts, &type_index)?;
                 if f.repeated {
                     flags = flags.with(FvFieldFlags::REPEATED);
                 }
@@ -508,28 +591,38 @@ impl SchemaDoc {
                     flags = flags.with(FvFieldFlags::SET);
                 }
                 if let Some(mk) = f.map_key {
-                    let key_ft = match proto_opts
+                    let key_hint = proto_opts
                         .and_then(|o| o.get("map_key_type"))
-                        .and_then(Value::as_str)
-                    {
-                        Some("int32" | "int64") => FvFieldType::Int,
-                        Some("sint32" | "sint64") => FvFieldType::Sint,
-                        Some("uint32" | "uint64") => FvFieldType::Uint,
-                        Some("fixed32") => FvFieldType::Fixed32,
-                        Some("fixed64") => FvFieldType::Fixed64,
-                        Some("sfixed32") => FvFieldType::Sfixed32,
-                        Some("sfixed64") => FvFieldType::Sfixed64,
+                        .and_then(Value::as_str);
+                    let (key_ft, key_bit64) = match key_hint {
+                        Some("bool") => (FvFieldType::Bool, false),
+                        Some("string") => (FvFieldType::String, false),
+                        Some("int32") => (FvFieldType::Int, false),
+                        Some("int64") => (FvFieldType::Int, true),
+                        Some("sint32") => (FvFieldType::Sint, false),
+                        Some("sint64") => (FvFieldType::Sint, true),
+                        Some("uint32") => (FvFieldType::Uint, false),
+                        Some("uint64") => (FvFieldType::Uint, true),
+                        Some("fixed32") => (FvFieldType::Fixed32, false),
+                        Some("fixed64") => (FvFieldType::Fixed64, true),
+                        Some("sfixed32") => (FvFieldType::Sfixed32, false),
+                        Some("sfixed64") => (FvFieldType::Sfixed64, true),
                         _ => match mk {
-                            MapKeyKind::String => FvFieldType::String,
-                            MapKeyKind::Int => FvFieldType::Int,
+                            MapKeyKind::String => (FvFieldType::String, false),
+                            MapKeyKind::Int => (FvFieldType::Int, true),
+                            MapKeyKind::Bool => (FvFieldType::Bool, false),
                         },
                     };
                     flags = flags.with_map_key(key_ft);
+                    if key_bit64 {
+                        flags = flags.with(FvFieldFlags::KEY_BIT64);
+                    }
                 }
 
                 let json_name = proto_opts
                     .and_then(|o| o.get("json_name"))
                     .and_then(Value::as_str)
+                    .filter(|jn| *jn != f.name.as_str())
                     .map(str::to_owned);
                 let cbor_tag = f
                     .options
@@ -566,14 +659,19 @@ impl SchemaDoc {
                 });
             }
 
-            let values = ty
-                .values
-                .iter()
-                .map(|ev| FvEnumVal {
-                    number: ev.value as i32,
+            let mut values = Vec::with_capacity(ty.values.len());
+            for ev in &ty.values {
+                let number = i32::try_from(ev.value).with_context(|| {
+                    format!(
+                        "enum {}.{} value {} out of i32 range",
+                        ty.name, ev.name, ev.value
+                    )
+                })?;
+                values.push(FvEnumVal {
+                    number,
                     name: ev.name.clone(),
-                })
-                .collect();
+                });
+            }
 
             out_types.push(FvTypeDef {
                 name: ty.name.clone(),
@@ -602,25 +700,39 @@ impl SchemaDoc {
     }
 }
 
+fn pascal_comp(s: &str) -> String {
+    let mut out = String::new();
+    for part in s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    out
+}
+
 fn map_field_to_fval(
+    type_name: &str,
+    field_name: &str,
     field_type: &str,
     proto_opts: Option<&Map<String, Value>>,
     type_index: &BTreeMap<&str, (u32, TypeKind)>,
-) -> (fval::schema::FieldType, fval::schema::FieldFlags, Option<u32>) {
+) -> Result<(fval::schema::FieldType, fval::schema::FieldFlags, Option<u32>)> {
     use fval::schema::{FieldFlags as FvFlags, FieldType as FvType};
 
     if let Some(hint) = proto_opts.and_then(|o| o.get("type")).and_then(Value::as_str) {
         match hint {
-            "sint32" => return (FvType::Sint, FvFlags::NONE, None),
-            "sint64" => return (FvType::Sint, FvFlags::NONE.with(FvFlags::BIT64), None),
-            "fixed32" => return (FvType::Fixed32, FvFlags::NONE, None),
-            "fixed64" => return (FvType::Fixed64, FvFlags::NONE.with(FvFlags::BIT64), None),
-            "sfixed32" => return (FvType::Sfixed32, FvFlags::NONE, None),
-            "sfixed64" => return (FvType::Sfixed64, FvFlags::NONE.with(FvFlags::BIT64), None),
+            "sint32" => return Ok((FvType::Sint, FvFlags::NONE, None)),
+            "sint64" => return Ok((FvType::Sint, FvFlags::NONE.with(FvFlags::BIT64), None)),
+            "fixed32" => return Ok((FvType::Fixed32, FvFlags::NONE, None)),
+            "fixed64" => return Ok((FvType::Fixed64, FvFlags::NONE.with(FvFlags::BIT64), None)),
+            "sfixed32" => return Ok((FvType::Sfixed32, FvFlags::NONE, None)),
+            "sfixed64" => return Ok((FvType::Sfixed64, FvFlags::NONE.with(FvFlags::BIT64), None)),
             _ => {}
         }
     }
-    match field_type {
+    Ok(match field_type {
         "bool" => (FvType::Bool, FvFlags::NONE, None),
         "i8" | "i16" | "i32" | "int" => (FvType::Int, FvFlags::NONE, None),
         "i64" => (FvType::Int, FvFlags::NONE.with(FvFlags::BIT64), None),
@@ -629,8 +741,9 @@ fn map_field_to_fval(
         "f32" | "float" => (FvType::F32, FvFlags::NONE, None),
         "f64" | "double" => (FvType::F64, FvFlags::NONE, None),
         "string" | "text" => (FvType::String, FvFlags::NONE, None),
-        "bytes" => (FvType::Bytes, FvFlags::NONE, None),
-        "any" | "value" => (FvType::Any, FvFlags::NONE, None),
+        "bytes" | "encoded" => (FvType::Bytes, FvFlags::NONE, None),
+        s if s.starts_with("bytes[") => (FvType::Bytes, FvFlags::NONE, None),
+        "any" | "value" | "object" | "array" => (FvType::Any, FvFlags::NONE, None),
         other => {
             if let Some(&(idx, kind)) = type_index.get(other) {
                 let ft = match kind {
@@ -639,10 +752,10 @@ fn map_field_to_fval(
                 };
                 (ft, FvFlags::NONE, Some(idx))
             } else {
-                (FvType::Any, FvFlags::NONE, None)
+                bail!("unknown field type {other:?} on {type_name}.{field_name}");
             }
         }
-    }
+    })
 }
 
 fn encode_options(encoder: &mut Encoder<Vec<u8>>, options: &BTreeMap<String, Value>) -> Result<()> {
@@ -1597,6 +1710,7 @@ fn parse_field_type_expr(
         let k = k.trim();
         let v = v.trim();
         let mk = match k {
+            "bool" => Some(MapKeyKind::Bool),
             "string" => Some(MapKeyKind::String),
             "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "sint32"
             | "sint64" | "fixed32" | "fixed64" | "sfixed32" | "sfixed64" => Some(MapKeyKind::Int),
@@ -2470,6 +2584,7 @@ fn fields_from_tools_object(
         {
             let mk = match prop.get("x-map-key").and_then(Value::as_str) {
                 Some("int") => MapKeyKind::Int,
+                Some("bool") => MapKeyKind::Bool,
                 _ => MapKeyKind::String,
             };
             map_key = Some(mk);
@@ -2853,19 +2968,20 @@ mod tests {
 
 
     #[test]
-    fn fval_wire_and_rfc_cbor_and_proto_binary_round_trip() {
+    fn fval_wire_and_flat_and_minimal_schema_round_trip() {
         let mut v = SchemaDoc::from_json_value(&json!({
             "format": SCHEMA_FORMAT,
             "package": "demo.pkg",
             "version": "1",
-            "components": [{"name": "demo", "index": 9}],
+            "components": [{"name": "demo", "index": 9, "doc": "Demo doc"}],
             "types": [{
                 "kind": "record",
                 "name": "Req",
+                "doc": "Request doc",
                 "options": {"c": {"struct": true, "c": "demo_req", "size_field": true}},
                 "fields": [
-                    {"tag": 1, "name": "addr", "type": "bytes", "options": {"c": {"fixed_len": 6}}},
-                    {"tag": 2, "name": "name", "type": "string", "options": {"c": {"max_len": 32}}}
+                    {"tag": 1, "name": "addr", "type": "bytes", "description": "MAC addr", "options": {"c": {"fixed_len": 6}}},
+                    {"tag": 2, "name": "name", "type": "string", "max": "32 B", "options": {"c": {"max_len": 32}}}
                 ]
             }],
             "methods": [{
@@ -2876,7 +2992,8 @@ mod tests {
                 "summary": "Ping node",
                 "visibility": "public",
                 "request": {"type": "Req"},
-                "response": {},
+                "response": {"fields": [{"tag": 1, "name": "ok", "type": "bool"}]},
+                "errors": [{"name": "busy", "description": "Busy"}],
                 "options": {"access": "authenticated", "tier": "core"}
             }]
         }))
@@ -2889,17 +3006,63 @@ mod tests {
         let fval2 = v.encode_fval_wire().unwrap();
         assert_eq!(SchemaDoc::decode_fval(&fval2).unwrap(), v);
 
-        let cbor = v.encode_rfc_cbor().unwrap();
-        assert_eq!(SchemaDoc::decode_rfc_cbor(&cbor).unwrap(), v);
+        let stripped = v.strip_docs();
+        assert!(stripped.components[0].doc.is_none());
+        assert!(stripped.types[0].doc.is_none());
+        assert!(stripped.types[0].fields[0].description.is_none());
+        assert!(stripped.methods[0].summary.is_empty());
+        assert!(stripped.methods[0].errors.is_empty());
 
-        let pb = v.to_proto_descriptor_set("demo.proto").unwrap();
-        let from_pb = SchemaDoc::from_proto_descriptor_set(&pb, None).unwrap();
-        assert_eq!(from_pb.components[0].index, Some(9));
-        assert_eq!(from_pb.types[0].options["c"]["c"], json!("demo_req"));
-        assert_eq!(from_pb.types[0].options["c"]["size_field"], json!(true));
-        assert_eq!(from_pb.types[0].fields[0].options["c"]["fixed_len"], json!(6));
-        assert_eq!(from_pb.types[0].fields[1].options["c"]["max_len"], json!(32));
-        assert_eq!(from_pb.methods[0].options["access"], json!("authenticated"));
-        assert_eq!(from_pb.methods[0].options["tier"], json!("core"));
+        let min_schema = v.to_minimal_fval_schema(Some("Req")).unwrap();
+        let min_flat = min_schema.encode_flat().unwrap();
+        let rt_min = fval::schema::Schema::decode_flat(Flat::from_bytes(&min_flat).unwrap().root()).unwrap();
+        assert_eq!(rt_min, min_schema);
+        assert!(rt_min.types.iter().any(|t| t.name == "DemoPingResponse"));
+    }
+
+    #[test]
+    fn to_fval_schema_validates_enum_bounds_unknown_types_and_bool_map_keys() {
+        let bad_enum = SchemaDoc::from_json_value(&json!({
+            "format": SCHEMA_FORMAT,
+            "package": "demo.check",
+            "methods": [],
+            "types": [{
+                "kind": "enum",
+                "name": "HugeEnum",
+                "values": [{"name": "TOO_BIG", "value": (i32::MAX as i64) + 1}]
+            }]
+        }))
+        .unwrap();
+        assert!(bad_enum.to_fval_schema(None).is_err());
+
+        let unknown_ty = SchemaDoc::from_json_value(&json!({
+            "format": SCHEMA_FORMAT,
+            "package": "demo.check",
+            "methods": [],
+            "types": [{
+                "kind": "record",
+                "name": "Req",
+                "fields": [{"tag": 1, "name": "x", "type": "no_such_type"}]
+            }]
+        }))
+        .unwrap();
+        assert!(unknown_ty.to_fval_schema(Some("Req")).is_err());
+
+        let bool_map = SchemaDoc::from_json_value(&json!({
+            "format": SCHEMA_FORMAT,
+            "package": "demo.check",
+            "methods": [],
+            "types": [{
+                "kind": "record",
+                "name": "Flags",
+                "fields": [{"tag": 1, "name": "labels", "type": "string", "map_key": "bool"}]
+            }]
+        }))
+        .unwrap();
+        let compiled = bool_map.to_fval_schema(Some("Flags")).unwrap();
+        assert_eq!(
+            compiled.types[0].fields[0].flags.map_key_ftype(),
+            Ok(Some(fval::schema::FieldType::Bool))
+        );
     }
 }

@@ -71,13 +71,36 @@ pub(crate) fn take<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], Code> {
     Ok(&start[..len])
 }
 
+#[inline]
+pub(crate) fn charge_work(work: &mut u32, cost: u32) -> Result<(), Code> {
+    if let Some(rem) = work.checked_sub(cost) {
+        *work = rem;
+        Ok(())
+    } else {
+        Err(Code::Nodes)
+    }
+}
+
 pub(crate) fn one(data: &[u8]) -> Result<Item<'_>, Code> {
     let mut r = Reader::new(data);
     let item = r.next().ok_or(Code::Malformed)?;
-    let mut all = Reader::new(data);
-    take(&mut all)?;
-    if !all.rest().is_empty() {
-        return Err(Code::Malformed);
+    match item {
+        Item::BeginList
+        | Item::BeginSet
+        | Item::BeginMap
+        | Item::BeginTagged
+        | Item::BeginChunkedBytes => {
+            let mut all = Reader::new(data);
+            take(&mut all)?;
+            if !all.rest().is_empty() {
+                return Err(Code::Malformed);
+            }
+        }
+        _ => {
+            if !r.rest().is_empty() {
+                return Err(Code::Malformed);
+            }
+        }
     }
     Ok(item)
 }
@@ -114,14 +137,44 @@ pub(crate) fn container_body(data: &[u8]) -> Result<(usize, &[u8]), Code> {
     }
 }
 
-pub(crate) fn map_len(c: Container<'_>) -> Result<usize, Code> {
+/// Count effective entries in an unsorted Part 1 wire map body under last-wins semantics
+/// without allocating heap or stack arrays.
+fn wire_map_effective_len(inner: &[u8], raw_n: usize, work: &mut u32) -> Result<usize, Code> {
+    let mut count = 0usize;
+    let mut scan = Reader::new(inner);
+    for _ in 0..raw_n {
+        let ks = wire_scalar(one(take(&mut scan)?)?).ok_or(Code::Malformed)?;
+        take(&mut scan)?;
+        if !wire_has_later_key(scan.rest(), ks, work)? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn wire_has_later_key(tail: &[u8], key: ScalarKey<'_>, work: &mut u32) -> Result<bool, Code> {
+    let mut scan = Reader::new(tail);
+    while !scan.rest().is_empty() {
+        charge_work(work, 1)?;
+        let k_slice = take(&mut scan)?;
+        take(&mut scan)?;
+        if let Some(other) = wire_scalar(one(k_slice)?)
+            && key.eq_scalar(&other)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn map_len(c: Container<'_>, work: &mut u32) -> Result<usize, Code> {
     match c {
         Container::Wire(data) => {
-            let (items, _) = container_body(data)?;
+            let (items, inner) = container_body(data)?;
             if items % 2 != 0 {
                 return Err(Code::Malformed);
             }
-            Ok(items / 2)
+            wire_map_effective_len(inner, items / 2, work)
         }
         Container::IndexedWire(iw, off) => {
             let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
@@ -131,7 +184,14 @@ pub(crate) fn map_len(c: Container<'_>) -> Result<usize, Code> {
             ) {
                 return Err(Code::Malformed);
             }
-            wv.len().map_err(|_| Code::Malformed)
+            if wv.is_indexed() {
+                wv.len().map_err(|_| Code::Malformed)
+            } else {
+                map_len(
+                    Container::Wire(wv.raw_value_bytes().map_err(|_| Code::Malformed)?),
+                    work,
+                )
+            }
         }
         Container::Flat(f, bw, wi) => {
             let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
@@ -141,7 +201,29 @@ pub(crate) fn map_len(c: Container<'_>) -> Result<usize, Code> {
             ) {
                 return Err(Code::Malformed);
             }
-            fv.len().map_err(|_| Code::Malformed)
+            let n = fv.len().map_err(|_| Code::Malformed)?;
+            if f.is_sorted() || fv.is_indexed() {
+                return Ok(n);
+            }
+            let mut count = 0usize;
+            for i in 0..n {
+                let (kf, _) = fv.pair_at(i).map_err(|_| Code::Malformed)?;
+                let ks = flat_scalar(kf)?.ok_or(Code::Malformed)?;
+                let mut shadowed = false;
+                for j in (i + 1)..n {
+                    charge_work(work, 1)?;
+                    let (kf2, _) = fv.pair_at(j).map_err(|_| Code::Malformed)?;
+                    let ks2 = flat_scalar(kf2)?.ok_or(Code::Malformed)?;
+                    if ks.eq_scalar(&ks2) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if !shadowed {
+                    count += 1;
+                }
+            }
+            Ok(count)
         }
     }
 }
@@ -434,31 +516,64 @@ pub(crate) fn encoded_len(v: Val<'_>) -> Result<usize, Code> {
     Ok(n)
 }
 
-pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code> {
+pub(crate) fn lookup<'a>(
+    c: Container<'a>,
+    key: Val<'_>,
+    work: &mut u32,
+) -> Result<Val<'a>, Code> {
     match c {
         Container::Wire(data) => {
             let mut dec = WireDecoder::new(data);
             match dec.next().map_err(|_| Code::Malformed)? {
-                Token::BeginMap | Token::BeginTagged => {
+                Token::BeginTagged => {
+                    let Val::Int(i) = key else {
+                        return Err(Code::NotFound);
+                    };
+                    if i < 1 || (i as u64) > fval::MAX_TAG as u64 {
+                        return Err(Code::NotFound);
+                    }
+                    let want = i as u64;
                     let (items, inner) = container_body(data)?;
                     if items % 2 != 0 {
                         return Err(Code::Malformed);
                     }
                     let mut r = Reader::new(inner);
+                    let mut found = None;
                     for _ in 0..(items / 2) {
+                        charge_work(work, 1)?;
                         let k = take(&mut r)?;
                         let v = take(&mut r)?;
-                        // Full-width schema keys are valid data but cannot match a CEL i32.
-                        if matches!(one(k)?, Item::Uint(n) if n > i32::MAX as u64)
-                            || matches!(one(k)?, Item::Neg(n) if n < i32::MIN as i64)
-                        {
-                            continue;
-                        }
-                        if matches!(equal(value(k)?, key), Ok(true)) {
-                            return value(v);
+                        if matches!(one(k)?, Item::Uint(n) if n == want) {
+                            found = Some(v);
                         }
                     }
-                    Err(Code::NotFound)
+                    found.map_or(Err(Code::NotFound), value)
+                }
+                Token::BeginMap => {
+                    let want = val_to_scalar(key);
+                    let (items, inner) = container_body(data)?;
+                    if items % 2 != 0 {
+                        return Err(Code::Malformed);
+                    }
+                    let mut r = Reader::new(inner);
+                    let mut found = None;
+                    for _ in 0..(items / 2) {
+                        charge_work(work, 1)?;
+                        let k = take(&mut r)?;
+                        let v = take(&mut r)?;
+                        let k_item = one(k)?;
+                        match k_item {
+                            Item::Uint(n) if n > i32::MAX as u64 => continue,
+                            Item::Neg(n) if n < i32::MIN as i64 => continue,
+                            _ => {}
+                        }
+                        if let (Some(ks), Some(ws)) = (wire_scalar(k_item), want)
+                            && ks.eq_scalar(&ws)
+                        {
+                            found = Some(v);
+                        }
+                    }
+                    found.map_or(Err(Code::NotFound), value)
                 }
                 Token::BeginList => {
                     let Val::Int(i) = key else {
@@ -470,6 +585,7 @@ pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code
                         return Err(Code::NotFound);
                     }
                     for _ in 0..i {
+                        charge_work(work, 1)?;
                         take(&mut r)?;
                     }
                     value(take(&mut r)?)
@@ -478,6 +594,7 @@ pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code
             }
         }
         Container::IndexedWire(iw, off) => {
+            charge_work(work, 1)?;
             let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
             match wv.token().map_err(|_| Code::Malformed)? {
                 Token::BeginList => {
@@ -505,25 +622,20 @@ pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code
                     }
                 }
                 Token::BeginMap => {
+                    if !wv.is_indexed() {
+                        return lookup(
+                            Container::Wire(wv.raw_value_bytes().map_err(|_| Code::Malformed)?),
+                            key,
+                            work,
+                        );
+                    }
                     let found = match key {
                         Val::Int(i) => wv.get_int(i.into()).map_err(|_| Code::Malformed)?,
                         Val::Text(s) | Val::Bytes(s) => {
                             wv.get_bytes(s).map_err(|_| Code::Malformed)?
                         }
                         Val::Bool(b) => wv.get_bool(b).map_err(|_| Code::Malformed)?,
-                        Val::Null => {
-                            if wv.is_indexed() {
-                                None
-                            } else {
-                                return lookup(
-                                    Container::Wire(
-                                        wv.raw_value_bytes().map_err(|_| Code::Malformed)?,
-                                    ),
-                                    key,
-                                );
-                            }
-                        }
-                        Val::List(_) | Val::Map(_) => None,
+                        Val::Null | Val::List(_) | Val::Map(_) => None,
                     };
                     match found {
                         Some(v) => wire_val_to_cel(iw, v),
@@ -534,6 +646,7 @@ pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code
             }
         }
         Container::Flat(f, bw, wi) => {
+            charge_work(work, 1)?;
             let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
             match fv.kind().map_err(|_| Code::Malformed)? {
                 Kind::List => {
@@ -579,7 +692,11 @@ pub(crate) fn lookup<'a>(c: Container<'a>, key: Val<'_>) -> Result<Val<'a>, Code
     }
 }
 
-pub(crate) fn lookup_tag(c: Container<'_>, tag: u64) -> Result<Val<'_>, Code> {
+pub(crate) fn lookup_tag<'a>(
+    c: Container<'a>,
+    tag: u64,
+    work: &mut u32,
+) -> Result<Val<'a>, Code> {
     match c {
         Container::Wire(data) => {
             if !matches!(data.first(), Some(&op::MAP | &op::TAGGED)) {
@@ -590,16 +707,19 @@ pub(crate) fn lookup_tag(c: Container<'_>, tag: u64) -> Result<Val<'_>, Code> {
                 return Err(Code::Malformed);
             }
             let mut r = Reader::new(inner);
+            let mut found = None;
             for _ in 0..(items / 2) {
+                charge_work(work, 1)?;
                 let k = take(&mut r)?;
                 let v = take(&mut r)?;
                 if matches!(one(k), Ok(Item::Uint(n)) if n == tag) {
-                    return value(v);
+                    found = Some(v);
                 }
             }
-            Err(Code::NotFound)
+            found.map_or(Err(Code::NotFound), value)
         }
         Container::IndexedWire(iw, off) => {
+            charge_work(work, 1)?;
             let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
             match wv.token().map_err(|_| Code::Malformed)? {
                 Token::BeginTagged => {
@@ -619,6 +739,7 @@ pub(crate) fn lookup_tag(c: Container<'_>, tag: u64) -> Result<Val<'_>, Code> {
             }
         }
         Container::Flat(f, bw, wi) => {
+            charge_work(work, 1)?;
             let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
             match fv.kind().map_err(|_| Code::Malformed)? {
                 Kind::Tagged => {
@@ -641,13 +762,18 @@ pub(crate) fn lookup_tag(c: Container<'_>, tag: u64) -> Result<Val<'_>, Code> {
 }
 
 #[inline(never)]
-pub(crate) fn list_contains(c: Container<'_>, needle: Val<'_>) -> Result<bool, Code> {
+pub(crate) fn list_contains(
+    c: Container<'_>,
+    needle: Val<'_>,
+    work: &mut u32,
+) -> Result<bool, Code> {
     match c {
         Container::Wire(s) => {
             let (n, mut r) = array(s)?;
             let mut found = false;
             for _ in 0..n {
-                match equal(needle, value(take(&mut r)?)?) {
+                charge_work(work, 1)?;
+                match equal(needle, value(take(&mut r)?)?, work) {
                     Ok(true) => found = true,
                     Ok(false) | Err(Code::Type) => {}
                     Err(e) => return Err(e),
@@ -659,8 +785,9 @@ pub(crate) fn list_contains(c: Container<'_>, needle: Val<'_>) -> Result<bool, C
             let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
             let mut found = false;
             for item in wv.list_iter().map_err(|_| Code::Malformed)? {
+                charge_work(work, 1)?;
                 let iv = item.map_err(|_| Code::Malformed)?;
-                match equal(needle, wire_val_to_cel(iw, iv)?) {
+                match equal(needle, wire_val_to_cel(iw, iv)?, work) {
                     Ok(true) => found = true,
                     Ok(false) | Err(Code::Type) => {}
                     Err(e) => return Err(e),
@@ -673,8 +800,9 @@ pub(crate) fn list_contains(c: Container<'_>, needle: Val<'_>) -> Result<bool, C
             let n = fv.len().map_err(|_| Code::Malformed)?;
             let mut found = false;
             for i in 0..n {
+                charge_work(work, 1)?;
                 let child = fv.at(i).map_err(|_| Code::Malformed)?;
-                match equal(needle, flat_val_to_cel(f, child)?) {
+                match equal(needle, flat_val_to_cel(f, child)?, work) {
                     Ok(true) => found = true,
                     Ok(false) | Err(Code::Type) => {}
                     Err(e) => return Err(e),
@@ -690,7 +818,6 @@ enum ScalarKey<'a> {
     Uint(u64),
     Neg(i64),
     Bool(bool),
-    Null,
     Bytes(&'a [u8]),
 }
 
@@ -701,10 +828,24 @@ impl ScalarKey<'_> {
             (ScalarKey::Uint(x), ScalarKey::Uint(y)) => x == y,
             (ScalarKey::Neg(x), ScalarKey::Neg(y)) => x == y,
             (ScalarKey::Bool(x), ScalarKey::Bool(y)) => x == y,
-            (ScalarKey::Null, ScalarKey::Null) => true,
             (ScalarKey::Bytes(x), ScalarKey::Bytes(y)) => x == y,
             _ => false,
         }
+    }
+}
+
+fn val_to_scalar<'a>(v: Val<'a>) -> Option<ScalarKey<'a>> {
+    match v {
+        Val::Int(i) => {
+            if i >= 0 {
+                Some(ScalarKey::Uint(i as u64))
+            } else {
+                Some(ScalarKey::Neg(i as i64))
+            }
+        }
+        Val::Bool(b) => Some(ScalarKey::Bool(b)),
+        Val::Text(s) | Val::Bytes(s) => Some(ScalarKey::Bytes(s)),
+        Val::Null | Val::List(_) | Val::Map(_) => None,
     }
 }
 
@@ -726,7 +867,6 @@ fn wire_scalar(item: Item<'_>) -> Option<ScalarKey<'_>> {
         Item::Uint(u) => Some(ScalarKey::Uint(u)),
         Item::Neg(n) => Some(ScalarKey::Neg(n)),
         Item::Bool(b) => Some(ScalarKey::Bool(b)),
-        Item::None => Some(ScalarKey::Null),
         Item::Bytes(b) => Some(ScalarKey::Bytes(b)),
         _ => None,
     }
@@ -737,7 +877,6 @@ fn flat_scalar(fv: FlatVal<'_>) -> Result<Option<ScalarKey<'_>>, Code> {
         Kind::Uint => Some(ScalarKey::Uint(fv.as_u64().map_err(|_| Code::Malformed)?)),
         Kind::Neg => Some(ScalarKey::Neg(fv.as_i64().map_err(|_| Code::Malformed)?)),
         Kind::Bool => Some(ScalarKey::Bool(fv.as_bool().map_err(|_| Code::Malformed)?)),
-        Kind::None => Some(ScalarKey::Null),
         Kind::Bytes => Some(ScalarKey::Bytes(fv.as_bytes().map_err(|_| Code::Malformed)?)),
         _ => None,
     })
@@ -762,7 +901,6 @@ fn inspect_any<'a>(item: AnyItem<'a>) -> Result<Option<InspectedItem<'a>>, Code>
                 Token::Uint(u) => Ok(Some(InspectedItem::Scalar(ScalarKey::Uint(u)))),
                 Token::Neg(n) => Ok(Some(InspectedItem::Scalar(ScalarKey::Neg(n)))),
                 Token::Bool(b) => Ok(Some(InspectedItem::Scalar(ScalarKey::Bool(b)))),
-                Token::None => Ok(Some(InspectedItem::Scalar(ScalarKey::Null))),
                 Token::Bytes(_) => Ok(Some(InspectedItem::Scalar(ScalarKey::Bytes(
                     wv.as_bytes().map_err(|_| Code::Malformed)?,
                 )))),
@@ -776,15 +914,45 @@ fn inspect_any<'a>(item: AnyItem<'a>) -> Result<Option<InspectedItem<'a>>, Code>
         AnyItem::Flat(f, bw, wi) => {
             let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
             match fv.kind().map_err(|_| Code::Malformed)? {
-                Kind::Uint | Kind::Neg | Kind::Bool | Kind::None | Kind::Bytes => {
+                Kind::Uint | Kind::Neg | Kind::Bool | Kind::Bytes => {
                     Ok(flat_scalar(fv)?.map(InspectedItem::Scalar))
                 }
                 Kind::List => Ok(Some(InspectedItem::List(Container::Flat(f, bw, wi)))),
                 Kind::Map | Kind::Tagged => Ok(Some(InspectedItem::Map(Container::Flat(f, bw, wi)))),
-                Kind::F32 | Kind::F64 | Kind::Set | Kind::Vec | Kind::ExtRef => Ok(None),
+                Kind::None | Kind::F32 | Kind::F64 | Kind::Set | Kind::Vec | Kind::ExtRef => {
+                    Ok(None)
+                }
             }
         }
     }
+}
+
+fn inspect_any_eq<'a>(item: AnyItem<'a>) -> Result<Option<InspectedEq<'a>>, Code> {
+    match inspect_any(item)? {
+        Some(InspectedItem::Scalar(sk)) => Ok(Some(InspectedEq::Scalar(sk))),
+        Some(InspectedItem::List(c)) => Ok(Some(InspectedEq::List(c))),
+        Some(InspectedItem::Map(c)) => Ok(Some(InspectedEq::Map(c))),
+        None => {
+            let is_null = match item {
+                AnyItem::Wire(s) => matches!(one(s)?, Item::None),
+                AnyItem::IndexedWire(iw, off) => {
+                    matches!(iw.val_at(off).map_err(|_| Code::Malformed)?.token(), Ok(Token::None))
+                }
+                AnyItem::Flat(f, bw, wi) => f
+                    .val_at(bw as usize, wi as usize)
+                    .map_err(|_| Code::Malformed)?
+                    .is_none(),
+            };
+            Ok(if is_null { Some(InspectedEq::Null) } else { None })
+        }
+    }
+}
+
+enum InspectedEq<'a> {
+    Scalar(ScalarKey<'a>),
+    Null,
+    List(Container<'a>),
+    Map(Container<'a>),
 }
 
 enum ListCursor<'a> {
@@ -862,63 +1030,60 @@ impl<'a> ListCursor<'a> {
 
 enum MapCursor<'a> {
     Wire(Reader<'a>, usize),
-    IndexedWire(&'a IndexedWire<'a>, WireEntryIter<'a>),
     Flat {
         f: &'a Flat<'a>,
         bw: u32,
         wi: u32,
         idx: usize,
         len: usize,
+        unique: bool,
     },
 }
 
 impl<'a> MapCursor<'a> {
-    fn new(c: Container<'a>, expected_len: usize) -> Result<Self, Code> {
+    fn new(c: Container<'a>) -> Result<Self, Code> {
         match c {
             Container::Wire(s) => {
-                let (_, inner) = container_body(s)?;
-                Ok(Self::Wire(Reader::new(inner), expected_len))
+                let (items, inner) = container_body(s)?;
+                Ok(Self::Wire(Reader::new(inner), items / 2))
             }
             Container::IndexedWire(iw, off) => {
                 let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
-                Ok(Self::IndexedWire(
-                    iw,
-                    wv.entry_iter().map_err(|_| Code::Malformed)?,
-                ))
+                let raw = wv.raw_value_bytes().map_err(|_| Code::Malformed)?;
+                let (items, inner) = container_body(raw)?;
+                Ok(Self::Wire(Reader::new(inner), items / 2))
             }
-            Container::Flat(f, bw, wi) => Ok(Self::Flat {
-                f,
-                bw,
-                wi,
-                idx: 0,
-                len: expected_len,
-            }),
+            Container::Flat(f, bw, wi) => {
+                let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
+                let len = fv.len().map_err(|_| Code::Malformed)?;
+                let unique = f.is_sorted() || fv.is_indexed();
+                Ok(Self::Flat {
+                    f,
+                    bw,
+                    wi,
+                    idx: 0,
+                    len,
+                    unique,
+                })
+            }
         }
     }
 
-    fn next_entry(&mut self) -> Result<(ScalarKey<'a>, AnyItem<'a>), Code> {
+    fn next_unshadowed_entry(
+        &mut self,
+        work: &mut u32,
+    ) -> Result<Option<(ScalarKey<'a>, AnyItem<'a>)>, Code> {
         match self {
             Self::Wire(r, rem) => {
-                if *rem == 0 {
-                    return Err(Code::Malformed);
+                while *rem != 0 {
+                    *rem -= 1;
+                    let k = wire_scalar(one(take(r)?)?).ok_or(Code::Malformed)?;
+                    let v = take(r)?;
+                    if !wire_has_later_key(r.rest(), k, work)? {
+                        return Ok(Some((k, AnyItem::Wire(v))));
+                    }
                 }
-                *rem -= 1;
-                let k = wire_scalar(one(take(r)?)?).ok_or(Code::Malformed)?;
-                let v = take(r)?;
-                Ok((k, AnyItem::Wire(v)))
-            }
-            Self::IndexedWire(iw, iter) => {
-                let (kw, vw) = iter
-                    .next()
-                    .ok_or(Code::Malformed)?
-                    .map_err(|_| Code::Malformed)?;
-                let k_off = kw.wire_offset().ok_or(Code::Malformed)?;
-                let v_off = vw.wire_offset().ok_or(Code::Malformed)?;
-                let k = match inspect_any(AnyItem::IndexedWire(*iw, k_off))? {
-                    Some(InspectedItem::Scalar(sk)) => sk,
-                    _ => return Err(Code::Malformed),
-                };
-                Ok((k, AnyItem::IndexedWire(*iw, v_off)))
+                Ok(None)
             }
             Self::Flat {
                 f,
@@ -926,41 +1091,73 @@ impl<'a> MapCursor<'a> {
                 wi,
                 idx,
                 len,
+                unique,
             } => {
-                if *idx >= *len {
-                    return Err(Code::Malformed);
-                }
                 let fv = f.val_at(*bw as usize, *wi as usize).map_err(|_| Code::Malformed)?;
-                let (kf, vf) = fv.pair_at(*idx).map_err(|_| Code::Malformed)?;
-                *idx += 1;
-                let k = flat_scalar(kf)?.ok_or(Code::Malformed)?;
-                let (vbw, vwi) = vf.val_pos();
-                Ok((k, AnyItem::Flat(*f, vbw as u32, vwi as u32)))
+                while *idx < *len {
+                    let cur = *idx;
+                    *idx += 1;
+                    let (kf, vf) = fv.pair_at(cur).map_err(|_| Code::Malformed)?;
+                    let k = flat_scalar(kf)?.ok_or(Code::Malformed)?;
+                    if !*unique {
+                        let mut shadowed = false;
+                        for j in *idx..*len {
+                            charge_work(work, 1)?;
+                            let (kf2, _) = fv.pair_at(j).map_err(|_| Code::Malformed)?;
+                            let k2 = flat_scalar(kf2)?.ok_or(Code::Malformed)?;
+                            if k.eq_scalar(&k2) {
+                                shadowed = true;
+                                break;
+                            }
+                        }
+                        if shadowed {
+                            continue;
+                        }
+                    }
+                    let (vbw, vwi) = vf.val_pos();
+                    return Ok(Some((k, AnyItem::Flat(*f, vbw as u32, vwi as u32))));
+                }
+                Ok(None)
             }
         }
     }
 }
 
-fn map_find_scalar<'a>(c: Container<'a>, key: ScalarKey<'_>) -> Result<Option<AnyItem<'a>>, Code> {
+fn map_find_scalar<'a>(
+    c: Container<'a>,
+    key: ScalarKey<'_>,
+    work: &mut u32,
+) -> Result<Option<AnyItem<'a>>, Code> {
     match c {
         Container::Wire(s) => {
+            let is_tagged = match s.first() {
+                Some(&op::TAGGED) => true,
+                Some(&op::MAP) => false,
+                _ => return Err(Code::Malformed),
+            };
+            if is_tagged && !matches!(key, ScalarKey::Uint(u) if u >= 1 && u <= fval::MAX_TAG as u64) {
+                return Ok(None);
+            }
             let (items, inner) = container_body(s)?;
             if items % 2 != 0 {
                 return Err(Code::Malformed);
             }
             let mut scan = Reader::new(inner);
+            let mut found = None;
             for _ in 0..(items / 2) {
+                charge_work(work, 1)?;
                 let k_slice = take(&mut scan)?;
                 let v_slice = take(&mut scan)?;
                 if let Some(other) = wire_scalar(one(k_slice)?)
                     && key.eq_scalar(&other)
                 {
-                    return Ok(Some(AnyItem::Wire(v_slice)));
+                    found = Some(AnyItem::Wire(v_slice));
                 }
             }
-            Ok(None)
+            Ok(found)
         }
         Container::IndexedWire(iw, off) => {
+            charge_work(work, 1)?;
             let wv = iw.val_at(off).map_err(|_| Code::Malformed)?;
             let found = match wv.token().map_err(|_| Code::Malformed)? {
                 Token::BeginTagged => match key {
@@ -969,22 +1166,21 @@ fn map_find_scalar<'a>(c: Container<'a>, key: ScalarKey<'_>) -> Result<Option<An
                     }
                     _ => None,
                 },
-                Token::BeginMap => match key {
-                    ScalarKey::Uint(u) => wv.get_u64(u).map_err(|_| Code::Malformed)?,
-                    ScalarKey::Neg(n) => wv.get_i64(n).map_err(|_| Code::Malformed)?,
-                    ScalarKey::Bool(b) => wv.get_bool(b).map_err(|_| Code::Malformed)?,
-                    ScalarKey::Bytes(bs) => wv.get_bytes(bs).map_err(|_| Code::Malformed)?,
-                    ScalarKey::Null => {
-                        if wv.is_indexed() {
-                            None
-                        } else {
-                            return map_find_scalar(
-                                Container::Wire(wv.raw_value_bytes().map_err(|_| Code::Malformed)?),
-                                ScalarKey::Null,
-                            );
-                        }
+                Token::BeginMap => {
+                    if !wv.is_indexed() {
+                        return map_find_scalar(
+                            Container::Wire(wv.raw_value_bytes().map_err(|_| Code::Malformed)?),
+                            key,
+                            work,
+                        );
                     }
-                },
+                    match key {
+                        ScalarKey::Uint(u) => wv.get_u64(u).map_err(|_| Code::Malformed)?,
+                        ScalarKey::Neg(n) => wv.get_i64(n).map_err(|_| Code::Malformed)?,
+                        ScalarKey::Bool(b) => wv.get_bool(b).map_err(|_| Code::Malformed)?,
+                        ScalarKey::Bytes(bs) => wv.get_bytes(bs).map_err(|_| Code::Malformed)?,
+                    }
+                }
                 _ => return Err(Code::Malformed),
             };
             Ok(match found {
@@ -996,6 +1192,7 @@ fn map_find_scalar<'a>(c: Container<'a>, key: ScalarKey<'_>) -> Result<Option<An
             })
         }
         Container::Flat(f, bw, wi) => {
+            charge_work(work, 1)?;
             let fv = f.val_at(bw as usize, wi as usize).map_err(|_| Code::Malformed)?;
             let found = match fv.kind().map_err(|_| Code::Malformed)? {
                 Kind::Tagged => match key {
@@ -1009,7 +1206,6 @@ fn map_find_scalar<'a>(c: Container<'a>, key: ScalarKey<'_>) -> Result<Option<An
                     ScalarKey::Neg(n) => fv.get_int(n).map_err(|_| Code::Malformed)?,
                     ScalarKey::Bool(b) => fv.get_bool(b).map_err(|_| Code::Malformed)?,
                     ScalarKey::Bytes(bs) => fv.get_bytes(bs).map_err(|_| Code::Malformed)?,
-                    ScalarKey::Null => None,
                 },
                 _ => return Err(Code::Malformed),
             };
@@ -1021,22 +1217,34 @@ fn map_find_scalar<'a>(c: Container<'a>, key: ScalarKey<'_>) -> Result<Option<An
     }
 }
 
-pub(crate) fn equal(a: Val<'_>, b: Val<'_>) -> Result<bool, Code> {
+pub(crate) fn equal(a: Val<'_>, b: Val<'_>, work: &mut u32) -> Result<bool, Code> {
     Ok(match (a, b) {
         (Val::Null, Val::Null) => true,
         (Val::Null, _) | (_, Val::Null) => false,
         (Val::Int(a), Val::Int(b)) => a == b,
         (Val::Bool(a), Val::Bool(b)) => a == b,
-        (Val::Text(a) | Val::Bytes(a), Val::Text(b) | Val::Bytes(b)) => a == b,
-        (Val::List(a), Val::List(b)) => container_eq(a, b, 0)?,
-        (Val::Map(a), Val::Map(b)) => container_eq(a, b, 0)?,
+        (Val::Text(a) | Val::Bytes(a), Val::Text(b) | Val::Bytes(b)) => {
+            if a.len() != b.len() {
+                false
+            } else {
+                charge_work(work, 1 + (a.len() / 64) as u32)?;
+                a == b
+            }
+        }
+        (Val::List(a), Val::List(b)) => container_eq(a, b, 0, work)?,
+        (Val::Map(a), Val::Map(b)) => container_eq(a, b, 0, work)?,
         _ => false,
     })
 }
 
-fn container_eq<'a>(a: Container<'a>, b: Container<'a>, depth: u32) -> Result<bool, Code> {
+fn container_eq<'a>(
+    a: Container<'a>,
+    b: Container<'a>,
+    depth: u32,
+    work: &mut u32,
+) -> Result<bool, Code> {
     if let (Container::Wire(sa), Container::Wire(sb)) = (a, b) {
-        return val_eq(sa, sb, depth);
+        return val_eq_budgeted(sa, sb, depth, work);
     }
     container_eq_heavy(
         match a {
@@ -1050,6 +1258,7 @@ fn container_eq<'a>(a: Container<'a>, b: Container<'a>, depth: u32) -> Result<bo
             Container::Flat(f, bw, wi) => AnyItem::Flat(f, bw, wi),
         },
         depth,
+        work,
     )
 }
 
@@ -1059,11 +1268,12 @@ fn container_eq_heavy<'a>(
     a: AnyItem<'a>,
     b: AnyItem<'a>,
     depth: u32,
+    work: &mut u32,
 ) -> Result<bool, Code> {
     enum Frame<'a> {
         Pair(AnyItem<'a>, AnyItem<'a>, u32),
         Array(ListCursor<'a>, ListCursor<'a>, usize, u32),
-        Map(MapCursor<'a>, Container<'a>, usize, u32),
+        Map(MapCursor<'a>, Container<'a>, u32),
     }
     fn push<'a>(
         work: &mut [Option<Frame<'a>>],
@@ -1075,19 +1285,20 @@ fn container_eq_heavy<'a>(
         *len += 1;
         Ok(())
     }
-    let mut work = [const { None }; MAX_VALUE_DEPTH as usize + 2];
+    let mut stack = [const { None }; MAX_VALUE_DEPTH as usize + 2];
     let mut len = 0;
-    push(&mut work, &mut len, Frame::Pair(a, b, depth))?;
+    push(&mut stack, &mut len, Frame::Pair(a, b, depth))?;
     while len != 0 {
+        charge_work(work, 1)?;
         len -= 1;
-        let frame = work[len].take().ok_or(Code::Malformed)?;
+        let frame = stack[len].take().ok_or(Code::Malformed)?;
         match frame {
             Frame::Pair(a, b, d) => {
                 if d > MAX_VALUE_DEPTH {
                     return Err(Code::Depth);
                 }
-                match (inspect_any(a)?, inspect_any(b)?) {
-                    (Some(InspectedItem::List(ca)), Some(InspectedItem::List(cb))) => {
+                match (inspect_any_eq(a)?, inspect_any_eq(b)?) {
+                    (Some(InspectedEq::List(ca)), Some(InspectedEq::List(cb))) => {
                         let n = list_len(ca)?;
                         let m = list_len(cb)?;
                         if n != m {
@@ -1096,21 +1307,25 @@ fn container_eq_heavy<'a>(
                         if n != 0 {
                             let la = ListCursor::new(ca, n)?;
                             let lb = ListCursor::new(cb, m)?;
-                            push(&mut work, &mut len, Frame::Array(la, lb, n, d))?;
+                            push(&mut stack, &mut len, Frame::Array(la, lb, n, d))?;
                         }
                     }
-                    (Some(InspectedItem::Map(ca)), Some(InspectedItem::Map(cb))) => {
-                        let n = map_len(ca)?;
-                        let m = map_len(cb)?;
+                    (Some(InspectedEq::Map(ca)), Some(InspectedEq::Map(cb))) => {
+                        let n = map_len(ca, work)?;
+                        let m = map_len(cb, work)?;
                         if n != m {
                             return Ok(false);
                         }
                         if n != 0 {
-                            let ma = MapCursor::new(ca, n)?;
-                            push(&mut work, &mut len, Frame::Map(ma, cb, n, d))?;
+                            let ma = MapCursor::new(ca)?;
+                            push(&mut stack, &mut len, Frame::Map(ma, cb, d))?;
                         }
                     }
-                    (Some(InspectedItem::Scalar(x)), Some(InspectedItem::Scalar(y))) => {
+                    (Some(InspectedEq::Null), Some(InspectedEq::Null)) => {}
+                    (Some(InspectedEq::Scalar(x)), Some(InspectedEq::Scalar(y))) => {
+                        if let ScalarKey::Bytes(bx) = x {
+                            charge_work(work, (bx.len() / 64) as u32)?;
+                        }
                         if !x.eq_scalar(&y) {
                             return Ok(false);
                         }
@@ -1122,18 +1337,17 @@ fn container_eq_heavy<'a>(
                 if n != 0 {
                     let av = a.next_item()?;
                     let bv = b.next_item()?;
-                    push(&mut work, &mut len, Frame::Array(a, b, n - 1, d))?;
-                    push(&mut work, &mut len, Frame::Pair(av, bv, d + 1))?;
+                    push(&mut stack, &mut len, Frame::Array(a, b, n - 1, d))?;
+                    push(&mut stack, &mut len, Frame::Pair(av, bv, d + 1))?;
                 }
             }
-            Frame::Map(mut a, b, n, d) => {
-                if n != 0 {
-                    let (key, value) = a.next_entry()?;
-                    let Some(other) = map_find_scalar(b, key)? else {
+            Frame::Map(mut a, b, d) => {
+                if let Some((key, value)) = a.next_unshadowed_entry(work)? {
+                    let Some(other) = map_find_scalar(b, key, work)? else {
                         return Ok(false);
                     };
-                    push(&mut work, &mut len, Frame::Map(a, b, n - 1, d))?;
-                    push(&mut work, &mut len, Frame::Pair(value, other, d + 1))?;
+                    push(&mut stack, &mut len, Frame::Map(a, b, d))?;
+                    push(&mut stack, &mut len, Frame::Pair(value, other, d + 1))?;
                 }
             }
         }
@@ -1143,7 +1357,16 @@ fn container_eq_heavy<'a>(
 
 /// Compact-stack iterative structural comparison over raw Part 1 slices (`Wire == Wire`).
 #[inline(never)]
-pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, Code> {
+pub(crate) fn val_eq_budgeted<'a>(
+    a: &'a [u8],
+    b: &'a [u8],
+    depth: u32,
+    work: &mut u32,
+) -> Result<bool, Code> {
+    if a == b {
+        charge_work(work, 1)?;
+        return Ok(true);
+    }
     enum WireFrame<'a> {
         Pair(&'a [u8], &'a [u8], u32),
         Array(Reader<'a>, Reader<'a>, usize, u32),
@@ -1159,16 +1382,20 @@ pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, C
         *len += 1;
         Ok(())
     }
-    let mut work = [const { None }; MAX_VALUE_DEPTH as usize + 2];
+    let mut stack = [const { None }; MAX_VALUE_DEPTH as usize + 2];
     let mut len = 0;
-    push(&mut work, &mut len, WireFrame::Pair(a, b, depth))?;
+    push(&mut stack, &mut len, WireFrame::Pair(a, b, depth))?;
     while len != 0 {
+        charge_work(work, 1)?;
         len -= 1;
-        let frame = work[len].take().ok_or(Code::Malformed)?;
+        let frame = stack[len].take().ok_or(Code::Malformed)?;
         match frame {
             WireFrame::Pair(a, b, d) => {
                 if d > MAX_VALUE_DEPTH {
                     return Err(Code::Depth);
+                }
+                if a == b {
+                    continue;
                 }
                 let x = one(a)?;
                 let y = one(b)?;
@@ -1179,7 +1406,7 @@ pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, C
                         if n != m {
                             return Ok(false);
                         }
-                        push(&mut work, &mut len, WireFrame::Array(ar, br, n, d))?;
+                        push(&mut stack, &mut len, WireFrame::Array(ar, br, n, d))?;
                     }
                     (
                         Item::BeginMap | Item::BeginTagged,
@@ -1190,18 +1417,26 @@ pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, C
                         if na % 2 != 0 || nb % 2 != 0 {
                             return Err(Code::Malformed);
                         }
-                        let (n, m) = (na / 2, nb / 2);
-                        if n != m {
+                        let (raw_n, raw_m) = (na / 2, nb / 2);
+                        let eff_a = wire_map_effective_len(ia, raw_n, work)?;
+                        let eff_b = wire_map_effective_len(ib, raw_m, work)?;
+                        if eff_a != eff_b {
                             return Ok(false);
                         }
-                        push(
-                            &mut work,
-                            &mut len,
-                            WireFrame::Map(Reader::new(ia), Reader::new(ib), n, m, d),
-                        )?;
+                        if eff_a != 0 {
+                            push(
+                                &mut stack,
+                                &mut len,
+                                WireFrame::Map(Reader::new(ia), Reader::new(ib), raw_n, raw_m, d),
+                            )?;
+                        }
                     }
+                    (Item::None, Item::None) => {}
                     _ => {
                         if let (Some(sx), Some(sy)) = (wire_scalar(x), wire_scalar(y)) {
+                            if let ScalarKey::Bytes(bx) = sx {
+                                charge_work(work, (bx.len() / 64) as u32)?;
+                            }
                             if !sx.eq_scalar(&sy) {
                                 return Ok(false);
                             }
@@ -1215,31 +1450,38 @@ pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, C
                 if n != 0 {
                     let av = take(&mut a)?;
                     let bv = take(&mut b)?;
-                    push(&mut work, &mut len, WireFrame::Array(a, b, n - 1, d))?;
-                    push(&mut work, &mut len, WireFrame::Pair(av, bv, d + 1))?;
+                    push(&mut stack, &mut len, WireFrame::Array(a, b, n - 1, d))?;
+                    push(&mut stack, &mut len, WireFrame::Pair(av, bv, d + 1))?;
                 }
             }
-            WireFrame::Map(mut a, b, n, m, d) => {
-                if n != 0 {
+            WireFrame::Map(mut a, b, mut n, m, d) => {
+                while n != 0 {
+                    n -= 1;
                     let key = wire_scalar(one(take(&mut a)?)?).ok_or(Code::Malformed)?;
                     let value = take(&mut a)?;
+                    if wire_has_later_key(a.rest(), key, work)? {
+                        continue;
+                    }
                     let mut scan = b;
                     let mut found = None;
                     for _ in 0..m {
+                        charge_work(work, 1)?;
                         let other_slice = take(&mut scan)?;
                         let v = take(&mut scan)?;
                         if let Some(other) = wire_scalar(one(other_slice)?)
                             && key.eq_scalar(&other)
                         {
                             found = Some(v);
-                            break;
                         }
                     }
                     let Some(other) = found else {
                         return Ok(false);
                     };
-                    push(&mut work, &mut len, WireFrame::Map(a, b, n - 1, m, d))?;
-                    push(&mut work, &mut len, WireFrame::Pair(value, other, d + 1))?;
+                    if n != 0 {
+                        push(&mut stack, &mut len, WireFrame::Map(a, b, n, m, d))?;
+                    }
+                    push(&mut stack, &mut len, WireFrame::Pair(value, other, d + 1))?;
+                    break;
                 }
             }
         }
@@ -1247,7 +1489,7 @@ pub(crate) fn val_eq<'a>(a: &'a [u8], b: &'a [u8], depth: u32) -> Result<bool, C
     Ok(true)
 }
 
-/// Validate one bounded CEL Part 1 value, including unique scalar map keys.
+/// Validate one bounded CEL Part 1 value (scalar map keys; duplicate keys use last-wins).
 /// `max_depth` limits nested data independently of expression nesting.
 pub fn validate_data(data: &[u8], max_depth: u32) -> Result<(), Code> {
     validate_value(
@@ -1256,6 +1498,7 @@ pub fn validate_data(data: &[u8], max_depth: u32) -> Result<(), Code> {
     )
 }
 
+#[inline(never)]
 pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
     if data.len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
@@ -1271,15 +1514,26 @@ pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
             return Err(Code::Malformed);
         }
     }
-    enum Frame<'a> {
-        List(Reader<'a>),
-        Map {
-            r: Reader<'a>,
-            expect_val: bool,
-        },
+    #[derive(Clone, Copy)]
+    struct Frame {
+        cur: u16,
+        end: u16,
+        /// bit 0: map/tagged container; bit 1: next item is map value
+        flags: u8,
     }
-    let mut stack: [Option<Frame<'_>>; MAX_VALUE_DEPTH as usize + 1] =
-        [const { None }; MAX_VALUE_DEPTH as usize + 1];
+    let base = data.as_ptr() as usize;
+    let span = |slice: &[u8]| -> Result<(u16, u16), Code> {
+        let off = (slice.as_ptr() as usize)
+            .checked_sub(base)
+            .ok_or(Code::Malformed)?;
+        let end = off.checked_add(slice.len()).ok_or(Code::Malformed)?;
+        if end > data.len() {
+            return Err(Code::Malformed);
+        }
+        Ok((off as u16, end as u16))
+    };
+
+    let mut stack = [Frame { cur: 0, end: 0, flags: 0 }; MAX_VALUE_DEPTH as usize + 1];
     let mut level = depth as usize;
     let mut cur_slice: Option<&[u8]> = Some(data);
 
@@ -1290,29 +1544,23 @@ pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
             if level == depth as usize {
                 break;
             }
-            let frame = stack[level].as_mut().ok_or(Code::Malformed)?;
-            match frame {
-                Frame::List(r) => {
-                    if r.rest().is_empty() {
-                        stack[level] = None;
-                        level -= 1;
-                        continue;
-                    }
-                    (take(r)?, false)
+            let frame = &mut stack[level];
+            if frame.cur >= frame.end {
+                if (frame.flags & 2) != 0 {
+                    return Err(Code::Malformed);
                 }
-                Frame::Map { r, expect_val } => {
-                    if r.rest().is_empty() {
-                        if *expect_val {
-                            return Err(Code::Malformed);
-                        }
-                        stack[level] = None;
-                        level -= 1;
-                        continue;
-                    }
-                    let is_key = !*expect_val;
-                    *expect_val = is_key;
-                    (take(r)?, is_key)
-                }
+                level -= 1;
+                continue;
+            }
+            let mut r = Reader::new(&data[frame.cur as usize..frame.end as usize]);
+            let s = take(&mut r)?;
+            frame.cur = frame.end - r.rest().len() as u16;
+            if (frame.flags & 1) != 0 {
+                let is_key = (frame.flags & 2) == 0;
+                frame.flags ^= 2;
+                (s, is_key)
+            } else {
+                (s, false)
             }
         };
 
@@ -1332,11 +1580,13 @@ pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
                     if level == MAX_VALUE_DEPTH as usize {
                         return Err(Code::Depth);
                     }
+                    let (cur, end) = span(inner)?;
                     level += 1;
-                    stack[level] = Some(Frame::List(Reader::new(inner)));
+                    stack[level] = Frame { cur, end, flags: 0 };
                 }
             }
             Item::BeginMap | Item::BeginTagged => {
+                let is_tagged = matches!(item, Item::BeginTagged);
                 let (items, inner) = container_body(item_slice)?;
                 if items % 2 != 0 {
                     return Err(Code::Malformed);
@@ -1345,37 +1595,14 @@ pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
                 if n > MAX_MAP_ENTRIES {
                     return Err(Code::Size);
                 }
-                let entries = Reader::new(inner);
-                let mut scan = entries;
-                for i in 0..n {
-                    let key = take(&mut scan)?;
-                    match one(key)? {
-                        Item::Uint(_)
-                        | Item::Neg(_)
-                        | Item::Bool(_)
-                        | Item::None
-                        | Item::Bytes(_) => {}
-                        _ => return Err(Code::Malformed),
-                    }
-                    take(&mut scan)?;
-                    let mut prior = entries;
-                    for _ in 0..i {
-                        let other = take(&mut prior)?;
-                        take(&mut prior)?;
-                        if val_eq(key, other, 0)? {
-                            return Err(Code::Malformed);
-                        }
-                    }
-                }
+                validate_wire_map_keys(inner, n, is_tagged)?;
                 if n != 0 {
                     if level == MAX_VALUE_DEPTH as usize {
                         return Err(Code::Depth);
                     }
+                    let (cur, end) = span(inner)?;
                     level += 1;
-                    stack[level] = Some(Frame::Map {
-                        r: Reader::new(inner),
-                        expect_val: false,
-                    });
+                    stack[level] = Frame { cur, end, flags: 1 };
                 }
             }
             // Reject F32, F64, Set, Vec, ChunkedBytes, Break, Eom in CEL data values.
@@ -1386,8 +1613,8 @@ pub(crate) fn validate_value(data: &[u8], depth: u32) -> Result<(), Code> {
 }
 
 /// Validate a bounded [`IndexedWire`] Part 1 buffer for CEL evaluation, authenticating any
-/// attached hash Index Block via [`IndexedWire::validate_all`] and skipping quadratic duplicate
-/// scans on already-indexed containers.
+/// attached hash Index Block via [`IndexedWire::validate_all`] (last-wins on duplicate keys
+/// in unindexed containers).
 pub fn validate_indexed_wire_data(vars: &IndexedWire<'_>, max_depth: u32) -> Result<(), Code> {
     validate_indexed_wire_value(
         vars,
@@ -1395,6 +1622,7 @@ pub fn validate_indexed_wire_data(vars: &IndexedWire<'_>, max_depth: u32) -> Res
     )
 }
 
+#[inline(never)]
 pub(crate) fn validate_indexed_wire_value(vars: &IndexedWire<'_>, depth: u32) -> Result<(), Code> {
     if vars.wire().len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
@@ -1468,14 +1696,14 @@ pub(crate) fn validate_indexed_wire_value(vars: &IndexedWire<'_>, depth: u32) ->
                 }
             }
             Token::BeginMap | Token::BeginTagged => {
+                let is_tagged = matches!(wv.token(), Ok(Token::BeginTagged));
                 let n = wv.len().map_err(|_| Code::Malformed)?;
                 if n > MAX_MAP_ENTRIES {
                     return Err(Code::Size);
                 }
-                // `validate_all` already guaranteed uniqueness & key validity on indexed containers.
-                if !wv.is_indexed() && n > 1 {
+                if !wv.is_indexed() && n > 0 {
                     let mut scan = wv.entry_iter().map_err(|_| Code::Malformed)?;
-                    for i in 0..n {
+                    for _ in 0..n {
                         let (k, _) = scan
                             .next()
                             .ok_or(Code::Malformed)?
@@ -1485,20 +1713,10 @@ pub(crate) fn validate_indexed_wire_value(vars: &IndexedWire<'_>, depth: u32) ->
                             Some(InspectedItem::Scalar(sk)) => sk,
                             _ => return Err(Code::Malformed),
                         };
-                        let mut prior = wv.entry_iter().map_err(|_| Code::Malformed)?;
-                        for _ in 0..i {
-                            let (ok, _) = prior
-                                .next()
-                                .ok_or(Code::Malformed)?
-                                .map_err(|_| Code::Malformed)?;
-                            let ok_off = ok.wire_offset().ok_or(Code::Malformed)?;
-                            let os = match inspect_any(AnyItem::IndexedWire(vars, ok_off))? {
-                                Some(InspectedItem::Scalar(sk)) => sk,
-                                _ => return Err(Code::Malformed),
-                            };
-                            if ks.eq_scalar(&os) {
-                                return Err(Code::Malformed);
-                            }
+                        if is_tagged
+                            && !matches!(ks, ScalarKey::Uint(t) if t >= 1 && t <= fval::MAX_TAG as u64)
+                        {
+                            return Err(Code::Malformed);
                         }
                     }
                 }
@@ -1517,8 +1735,8 @@ pub(crate) fn validate_indexed_wire_value(vars: &IndexedWire<'_>, depth: u32) ->
 }
 
 /// Validate a bounded Part 2 (`Flat`) buffer for CEL evaluation, authenticating buffer and
-/// attached index integrity via [`Flat::validate_all`] and skipping quadratic duplicate checks
-/// on sorted (`ROOT_FLAG_SORTED`) or hash-indexed (`ROOT_FLAG_INDEXED`) containers.
+/// attached index integrity via [`Flat::validate_all`] (last-wins on duplicate keys in
+/// unsorted/unindexed containers).
 pub fn validate_flat_data(vars: &Flat<'_>, max_depth: u32) -> Result<(), Code> {
     validate_flat_value(
         vars,
@@ -1526,6 +1744,7 @@ pub fn validate_flat_data(vars: &Flat<'_>, max_depth: u32) -> Result<(), Code> {
     )
 }
 
+#[inline(never)]
 pub(crate) fn validate_flat_value(vars: &Flat<'_>, depth: u32) -> Result<(), Code> {
     if vars.data_bytes().len() > MAX_INPUT_BYTES {
         return Err(Code::Size);
@@ -1611,19 +1830,9 @@ pub(crate) fn validate_flat_value(vars: &Flat<'_>, depth: u32) -> Result<(), Cod
                 if n > MAX_MAP_ENTRIES {
                     return Err(Code::Size);
                 }
-                let unique_guaranteed = vars.is_sorted() || fv.is_indexed();
                 for i in 0..n {
                     let (kf, _) = fv.pair_at(i).map_err(|_| Code::Malformed)?;
-                    let ks = flat_scalar(kf)?.ok_or(Code::Malformed)?;
-                    if !unique_guaranteed {
-                        for j in 0..i {
-                            let (ok, _) = fv.pair_at(j).map_err(|_| Code::Malformed)?;
-                            let os = flat_scalar(ok)?.ok_or(Code::Malformed)?;
-                            if ks.eq_scalar(&os) {
-                                return Err(Code::Malformed);
-                            }
-                        }
-                    }
+                    flat_scalar(kf)?.ok_or(Code::Malformed)?;
                 }
                 if n != 0 {
                     if level == MAX_VALUE_DEPTH as usize {
@@ -1637,6 +1846,20 @@ pub(crate) fn validate_flat_value(vars: &Flat<'_>, depth: u32) -> Result<(), Cod
                 return Err(Code::Malformed);
             }
         }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_wire_map_keys(inner: &[u8], n: usize, is_tagged: bool) -> Result<(), Code> {
+    let mut scan = Reader::new(inner);
+    for _ in 0..n {
+        let key_slice = take(&mut scan)?;
+        let ks = wire_scalar(one(key_slice)?).ok_or(Code::Malformed)?;
+        if is_tagged && !matches!(ks, ScalarKey::Uint(t) if t >= 1 && t <= fval::MAX_TAG as u64) {
+            return Err(Code::Malformed);
+        }
+        take(&mut scan)?;
     }
     Ok(())
 }

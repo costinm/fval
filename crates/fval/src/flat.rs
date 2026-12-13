@@ -450,20 +450,23 @@ impl<'a> Flat<'a> {
     #[inline]
     pub fn word(&self, idx: usize) -> Result<u32> {
         let off = idx.checked_mul(4).ok_or(Error::Bounds)?;
-        let s = self.bytes.get(off..off + 4).ok_or(Error::Bounds)?;
+        let end = off.checked_add(4).ok_or(Error::Bounds)?;
+        let s = self.bytes.get(off..end).ok_or(Error::Bounds)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     #[inline]
     fn index_word(&self, idx: usize) -> Result<u32> {
         let off = idx.checked_mul(4).ok_or(Error::Bounds)?;
-        let s = self.index.get(off..off + 4).ok_or(Error::Bounds)?;
+        let end = off.checked_add(4).ok_or(Error::Bounds)?;
+        let s = self.index.get(off..end).ok_or(Error::Bounds)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     #[inline]
     fn index_u16(&self, byte_off: usize) -> Result<u16> {
-        let s = self.index.get(byte_off..byte_off + 2).ok_or(Error::Bounds)?;
+        let end = byte_off.checked_add(2).ok_or(Error::Bounds)?;
+        let s = self.index.get(byte_off..end).ok_or(Error::Bounds)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
@@ -600,7 +603,7 @@ impl<'a> Flat<'a> {
             return Err(Error::Invalid);
         }
         let b = entry.bucket_count()?;
-        if count > b {
+        if count == 0 || count > b || b > count.saturating_mul(8).max(4) {
             return Err(Error::Invalid);
         }
         let mut non_zero = 0usize;
@@ -608,10 +611,11 @@ impl<'a> Flat<'a> {
             index_kind::HASH_IDX_U16 => {
                 let base_byte = entry.table_off.checked_mul(4).ok_or(Error::Bounds)?;
                 for pos in 0..b {
-                    let bucket = self.index_u16(base_byte + pos * 2)?;
+                    let pos_byte = pos.checked_mul(2).and_then(|d| base_byte.checked_add(d)).ok_or(Error::Bounds)?;
+                    let bucket = self.index_u16(pos_byte)?;
                     if bucket != 0 {
-                        let idx1 = (bucket & 0x0FFF) as usize;
-                        if idx1 == 0 || idx1 > count {
+                        let (_fp, dir_idx) = unpack_bucket_checked(bucket as u32, true)?;
+                        if dir_idx >= count {
                             return Err(Error::Bounds);
                         }
                         non_zero += 1;
@@ -620,10 +624,11 @@ impl<'a> Flat<'a> {
             }
             index_kind::HASH_IDX_U32 => {
                 for pos in 0..b {
-                    let bucket = self.index_word(entry.table_off + pos)?;
+                    let word_idx = entry.table_off.checked_add(pos).ok_or(Error::Bounds)?;
+                    let bucket = self.index_word(word_idx)?;
                     if bucket != 0 {
-                        let idx1 = (bucket & 0x00FF_FFFF) as usize;
-                        if idx1 == 0 || idx1 > count {
+                        let (_fp, dir_idx) = unpack_bucket_checked(bucket, false)?;
+                        if dir_idx >= count {
                             return Err(Error::Bounds);
                         }
                         non_zero += 1;
@@ -638,7 +643,7 @@ impl<'a> Flat<'a> {
 
         let mask = b - 1;
         let stride = if ck == ckind::SET { 1 } else { 2 };
-        let base_byte = entry.table_off * 4;
+        let base_byte = entry.table_off.checked_mul(4).ok_or(Error::Bounds)?;
         for dir_idx in 0..count {
             let kw = dir_word + dir_idx * stride;
             let (h, key_tag) = if ck == ckind::TAGGED {
@@ -662,22 +667,24 @@ impl<'a> Flat<'a> {
                 let pos = (start + step) & mask;
                 let (fp_match, cand_idx) = match entry.index_kind {
                     index_kind::HASH_IDX_U16 => {
-                        let bucket = self.index_u16(base_byte + pos * 2)?;
+                        let pos_byte = pos.checked_mul(2).and_then(|d| base_byte.checked_add(d)).ok_or(Error::Bounds)?;
+                        let bucket = self.index_u16(pos_byte)?;
                         if bucket == 0 {
                             break;
                         }
-                        let fp = (bucket >> 12) as u32;
+                        let (fp, cand_idx) = unpack_bucket_checked(bucket as u32, true)?;
                         let exp_fp = (h >> 28) & 0xF;
-                        (fp == exp_fp, ((bucket & 0x0FFF) as usize) - 1)
+                        (fp == exp_fp, cand_idx)
                     }
                     index_kind::HASH_IDX_U32 => {
-                        let bucket = self.index_word(entry.table_off + pos)?;
+                        let word_idx = entry.table_off.checked_add(pos).ok_or(Error::Bounds)?;
+                        let bucket = self.index_word(word_idx)?;
                         if bucket == 0 {
                             break;
                         }
-                        let fp = bucket >> 24;
+                        let (fp, cand_idx) = unpack_bucket_checked(bucket, false)?;
                         let exp_fp = h >> 24;
-                        (fp == exp_fp, ((bucket & 0x00FF_FFFF) as usize) - 1)
+                        (fp == exp_fp, cand_idx)
                     }
                     _ => return Err(Error::Unsupported),
                 };
@@ -858,12 +865,9 @@ impl<'a> Flat<'a> {
                         && ck != ckind::LIST
                         && let Some((eidx, entry)) = self.find_index_entry(dir_word, ck)
                     {
-                        let already = eidx < 1024 && ((matched_first[eidx / 64] >> (eidx % 64)) & 1 != 0);
-                        if !already {
-                            self.validate_container_index(dir_word, count, ck, &entry)?;
-                            if eidx < 1024 {
-                                matched_first[eidx / 64] |= 1u64 << (eidx % 64);
-                            }
+                        self.validate_container_index(dir_word, count, ck, &entry)?;
+                        if eidx < 1024 {
+                            matched_first[eidx / 64] |= 1u64 << (eidx % 64);
                         }
                     }
                     if depth >= cap {
@@ -886,24 +890,19 @@ impl<'a> Flat<'a> {
                     depth += 1;
                 }
             } else if (slot >> 24) == (0xD0 | ext::WIDE) {
-                let (wk, target_word, len_or_cnt) = val.wide_desc()?;
+                let (wk, _, _) = val.wide_desc()?;
                 match wk {
                     wide_kind::LIST | wide_kind::SET | wide_kind::MAP | wide_kind::TAGGED => {
                         let ck = wk - 1;
                         let (dir_word, count) = val.dir_bounds(ck)?;
-                        debug_assert_eq!(dir_word, target_word);
-                        debug_assert_eq!(count, len_or_cnt as usize);
                         if count > 0 {
                             if self.index_count > 0
                                 && ck != ckind::LIST
                                 && let Some((eidx, entry)) = self.find_index_entry(dir_word, ck)
                             {
-                                let already = eidx < 1024 && ((matched_first[eidx / 64] >> (eidx % 64)) & 1 != 0);
-                                if !already {
-                                    self.validate_container_index(dir_word, count, ck, &entry)?;
-                                    if eidx < 1024 {
-                                        matched_first[eidx / 64] |= 1u64 << (eidx % 64);
-                                    }
+                                self.validate_container_index(dir_word, count, ck, &entry)?;
+                                if eidx < 1024 {
+                                    matched_first[eidx / 64] |= 1u64 << (eidx % 64);
                                 }
                             }
                             if depth >= cap {
@@ -1203,25 +1202,30 @@ impl<'a> Flat<'a> {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<()> {
+        let max_bytes = self.data_bytes().len().saturating_mul(4).saturating_add(4096);
         self.root()
-            .to_wire_with_ext_limits(enc, &NoExt, max_depth, max_nodes)
+            .to_wire_with_ext_budgets(enc, &NoExt, max_depth, max_nodes, max_bytes)
     }
 
     /// Encode a root `LIST` buffer as an implicit Part 1 root `LIST` (items without outer `0xF1`/`0xFF`),
-    /// sharing one visited-node budget (`DEFAULT_MAX_ITEMS`) across all root items.
+    /// sharing one visited-node (`DEFAULT_MAX_ITEMS`) and byte budget across all root items.
     pub fn to_wire_root<S: Sink>(&self, enc: &mut Encoder<S>) -> Result<()> {
         let root = self.root();
         let count = root.len()?;
         if root.kind()? != Kind::List {
             return Err(Error::TypeMismatch);
         }
+        let max_bytes = self.data_bytes().len().saturating_mul(4).saturating_add(4096);
+        let start_len = enc.len();
         let mut visited = 1usize; // root LIST itself
         for i in 0..count {
+            let rem_bytes = max_bytes.saturating_sub(enc.len().saturating_sub(start_len));
             root.at(i)?.to_wire_with_ext_inner(
                 enc,
                 &NoExt,
                 DEFAULT_MAX_DEPTH,
                 DEFAULT_MAX_ITEMS,
+                rem_bytes,
                 &mut visited,
             )?;
         }
@@ -1263,6 +1267,17 @@ impl<'a> Val<'a> {
     #[inline]
     pub const fn val_pos(&self) -> (usize, usize) {
         (self.base_word, self.word_idx)
+    }
+
+    /// True when the backing buffer is validated/marked as canonical sorted order.
+    #[inline]
+    pub const fn is_sorted(&self) -> bool {
+        self.flat.sorted
+    }
+
+    #[inline]
+    pub(crate) fn flat_data_len(&self) -> usize {
+        self.flat.data_bytes().len()
     }
 
     #[inline]
@@ -1776,20 +1791,21 @@ impl<'a> Val<'a> {
                         return Ok(None);
                     }
                 }
+                let mut found = None;
                 for i in 0..count {
                     let w = self.flat.word(dir_word + 2 * i)?;
                     if (w >> 31) != 0 || w == 0 || w > MAX_TAG {
                         return Err(Error::TagOrder);
                     }
                     if w == tag {
-                        return Ok(Some(Val {
+                        found = Some(Val {
                             flat: self.flat,
                             base_word: dir_word,
                             word_idx: dir_word + 2 * i + 1,
-                        }));
+                        });
                     }
                 }
-                Ok(None)
+                Ok(found)
             }
             _ => Err(Error::TypeMismatch),
         }
@@ -1864,27 +1880,29 @@ impl<'a> Val<'a> {
         let h = hash_lookup_key(LookupKey::Uint(tag as u64), entry.seed);
         let start = (h as usize) & mask;
         let max_psl = (entry.max_psl as usize).min(b - 1);
-        let base_byte = entry.table_off * 4;
+        let base_byte = entry.table_off.checked_mul(4).ok_or(Error::Bounds)?;
         for step in 0..=max_psl {
             let pos = (start + step) & mask;
             let (fp_match, dir_idx) = match entry.index_kind {
                 index_kind::HASH_IDX_U16 => {
-                    let bucket = self.flat.index_u16(base_byte + pos * 2)?;
+                    let pos_byte = pos.checked_mul(2).and_then(|d| base_byte.checked_add(d)).ok_or(Error::Bounds)?;
+                    let bucket = self.flat.index_u16(pos_byte)?;
                     if bucket == 0 {
                         return Ok(None);
                     }
-                    let fp = (bucket >> 12) as u32;
+                    let (fp, dir_idx) = unpack_bucket_checked(bucket as u32, true)?;
                     let exp = (h >> 28) & 0xF;
-                    (fp == exp, ((bucket & 0x0FFF) as usize) - 1)
+                    (fp == exp, dir_idx)
                 }
                 index_kind::HASH_IDX_U32 => {
-                    let bucket = self.flat.index_word(entry.table_off + pos)?;
+                    let word_idx = entry.table_off.checked_add(pos).ok_or(Error::Bounds)?;
+                    let bucket = self.flat.index_word(word_idx)?;
                     if bucket == 0 {
                         return Ok(None);
                     }
-                    let fp = bucket >> 24;
+                    let (fp, dir_idx) = unpack_bucket_checked(bucket, false)?;
                     let exp = h >> 24;
-                    (fp == exp, ((bucket & 0x00FF_FFFF) as usize) - 1)
+                    (fp == exp, dir_idx)
                 }
                 _ => return Err(Error::Unsupported),
             };
@@ -1924,27 +1942,29 @@ impl<'a> Val<'a> {
         let h = hash_lookup_key(key, entry.seed);
         let start = (h as usize) & mask;
         let max_psl = (entry.max_psl as usize).min(b - 1);
-        let base_byte = entry.table_off * 4;
+        let base_byte = entry.table_off.checked_mul(4).ok_or(Error::Bounds)?;
         for step in 0..=max_psl {
             let pos = (start + step) & mask;
             let (fp_match, dir_idx) = match entry.index_kind {
                 index_kind::HASH_IDX_U16 => {
-                    let bucket = self.flat.index_u16(base_byte + pos * 2)?;
+                    let pos_byte = pos.checked_mul(2).and_then(|d| base_byte.checked_add(d)).ok_or(Error::Bounds)?;
+                    let bucket = self.flat.index_u16(pos_byte)?;
                     if bucket == 0 {
                         return Ok(None);
                     }
-                    let fp = (bucket >> 12) as u32;
+                    let (fp, dir_idx) = unpack_bucket_checked(bucket as u32, true)?;
                     let exp = (h >> 28) & 0xF;
-                    (fp == exp, ((bucket & 0x0FFF) as usize) - 1)
+                    (fp == exp, dir_idx)
                 }
                 index_kind::HASH_IDX_U32 => {
-                    let bucket = self.flat.index_word(entry.table_off + pos)?;
+                    let word_idx = entry.table_off.checked_add(pos).ok_or(Error::Bounds)?;
+                    let bucket = self.flat.index_word(word_idx)?;
                     if bucket == 0 {
                         return Ok(None);
                     }
-                    let fp = bucket >> 24;
+                    let (fp, dir_idx) = unpack_bucket_checked(bucket, false)?;
                     let exp = h >> 24;
-                    (fp == exp, ((bucket & 0x00FF_FFFF) as usize) - 1)
+                    (fp == exp, dir_idx)
                 }
                 _ => return Err(Error::Unsupported),
             };
@@ -2003,6 +2023,7 @@ impl<'a> Val<'a> {
                 return Ok(None);
             }
         }
+        let mut found = None;
         for i in 0..count {
             let kv = Val {
                 flat: self.flat,
@@ -2010,14 +2031,14 @@ impl<'a> Val<'a> {
                 word_idx: dir_word + 2 * i,
             };
             if compare_val_to_lookup(kv, key)? == Ordering::Equal {
-                return Ok(Some(Val {
+                found = Some(Val {
                     flat: self.flat,
                     base_word: dir_word,
                     word_idx: dir_word + 2 * i + 1,
-                }));
+                });
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     fn set_has(&self, key: LookupKey<'_>) -> Result<bool> {
@@ -2144,12 +2165,13 @@ impl<'a> Val<'a> {
     /// **Exception:** Local-only `EXT_REF` slots return [`Error::Unsupported`]; use
     /// [`Val::to_wire_with_ext`] to materialize raw `EXT_REF` slices from an [`ExtTable`].
     pub fn to_wire<S: Sink>(self, enc: &mut Encoder<S>) -> Result<()> {
-        self.to_wire_with_ext(enc, &NoExt)
+        let max_bytes = self.flat_data_len().saturating_mul(4).saturating_add(4096);
+        self.to_wire_with_ext_budgets(enc, &NoExt, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITEMS, max_bytes)
     }
 
     /// Iterative Part 2 -> Part 1 encoder that materializes `EXT_REF` (`ext_sub::RAW_BYTES`)
-    /// through `ext_tbl` (zero recursion), bounded by [`DEFAULT_MAX_DEPTH`] and
-    /// [`DEFAULT_MAX_ITEMS`] visited nodes to prevent DAG subtree amplification.
+    /// through `ext_tbl` (zero recursion), bounded by [`DEFAULT_MAX_DEPTH`],
+    /// [`DEFAULT_MAX_ITEMS`] visited nodes, and an output byte ceiling against DAG amplification.
     pub fn to_wire_with_ext<S: Sink, E: ExtTable>(
         self,
         enc: &mut Encoder<S>,
@@ -2166,8 +2188,24 @@ impl<'a> Val<'a> {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<()> {
+        let max_bytes = self
+            .flat_data_len()
+            .saturating_mul(4)
+            .saturating_add(16 * 1024 * 1024);
+        self.to_wire_with_ext_budgets(enc, ext_tbl, max_depth, max_nodes, max_bytes)
+    }
+
+    /// Iterative Part 2 -> Part 1 encoder with explicit `max_depth`, `max_nodes`, and `max_bytes` budgets.
+    pub fn to_wire_with_ext_budgets<S: Sink, E: ExtTable>(
+        self,
+        enc: &mut Encoder<S>,
+        ext_tbl: &E,
+        max_depth: usize,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Result<()> {
         let mut visited = 0usize;
-        self.to_wire_with_ext_inner(enc, ext_tbl, max_depth, max_nodes, &mut visited)
+        self.to_wire_with_ext_inner(enc, ext_tbl, max_depth, max_nodes, max_bytes, &mut visited)
     }
 
     fn to_wire_with_ext_inner<S: Sink, E: ExtTable>(
@@ -2176,6 +2214,7 @@ impl<'a> Val<'a> {
         ext_tbl: &E,
         max_depth: usize,
         max_nodes: usize,
+        max_bytes: usize,
         visited: &mut usize,
     ) -> Result<()> {
         #[derive(Clone, Copy)]
@@ -2195,6 +2234,7 @@ impl<'a> Val<'a> {
             prev_tag: u32,
         }
 
+        let start_len = enc.len();
         let cap = max_depth.min(DEFAULT_MAX_DEPTH);
         let mut stack = [WFrame {
             kind: WKind::List,
@@ -2216,6 +2256,9 @@ impl<'a> Val<'a> {
                 }
                 let f = &mut stack[depth - 1];
                 if f.idx >= f.count {
+                    if enc.len().saturating_sub(start_len).saturating_add(1) > max_bytes {
+                        return Err(Error::ItemLimit);
+                    }
                     enc.end()?;
                     depth -= 1;
                     continue;
@@ -2262,6 +2305,9 @@ impl<'a> Val<'a> {
                         }
                         f.prev_tag = raw;
                         enc.u64(raw as u64)?;
+                        if enc.len().saturating_sub(start_len) > max_bytes {
+                            return Err(Error::ItemLimit);
+                        }
                         Val {
                             flat: self.flat,
                             base_word: f.dir_word,
@@ -2281,11 +2327,32 @@ impl<'a> Val<'a> {
                 Kind::Neg => enc.i64(cur.as_i64()?)?,
                 Kind::F32 => enc.f32(cur.as_f32()?)?,
                 Kind::F64 => enc.f64(cur.as_f64()?)?,
-                Kind::Bytes => enc.bytes(cur.as_bytes()?)?,
+                Kind::Bytes => {
+                    let b = cur.as_bytes()?;
+                    if enc
+                        .len()
+                        .saturating_sub(start_len)
+                        .saturating_add(5)
+                        .saturating_add(b.len())
+                        > max_bytes
+                    {
+                        return Err(Error::ItemLimit);
+                    }
+                    enc.bytes(b)?;
+                }
                 Kind::None => enc.none()?,
                 Kind::Bool => enc.bool(cur.as_bool()?)?,
                 Kind::Vec => {
                     let (stride, count, raw) = cur.as_vec()?;
+                    if enc
+                        .len()
+                        .saturating_sub(start_len)
+                        .saturating_add(11)
+                        .saturating_add(raw.len())
+                        > max_bytes
+                    {
+                        return Err(Error::ItemLimit);
+                    }
                     enc.vec(stride, count, raw)?;
                 }
                 Kind::ExtRef => {
@@ -2296,6 +2363,15 @@ impl<'a> Val<'a> {
                     let raw = ext_tbl
                         .resolve(r.buf_id, r.off, r.len, r.sub_flags)
                         .ok_or(Error::Unsupported)?;
+                    if enc
+                        .len()
+                        .saturating_sub(start_len)
+                        .saturating_add(5)
+                        .saturating_add(raw.len())
+                        > max_bytes
+                    {
+                        return Err(Error::ItemLimit);
+                    }
                     enc.bytes(raw)?;
                 }
                 Kind::List => {
@@ -2378,6 +2454,9 @@ impl<'a> Val<'a> {
                         depth += 1;
                     }
                 }
+            }
+            if enc.len().saturating_sub(start_len) > max_bytes {
+                return Err(Error::ItemLimit);
             }
         }
     }
@@ -3380,6 +3459,21 @@ impl<W: WordStorage, S: StagedStack> Builder<W, S> {
     }
 }
 
+/// Convert a single Part 1 wire value into a caller-provided Part 2 slice (zero allocation).
+pub fn from_wire_into<'a>(
+    wire_bytes: &[u8],
+    out_buf: &'a mut [u8],
+    staged_buf: &mut [StagedSlot],
+) -> Result<&'a [u8]> {
+    let mut dec = Decoder::new(wire_bytes);
+    let mut b = Builder::from_slices(out_buf, staged_buf);
+    b.push_from_wire(&mut dec)?;
+    if !dec.is_finished() {
+        return Err(Error::Invalid);
+    }
+    b.finish_slice()
+}
+
 /// Convert a single Part 1 wire value into a newly allocated Part 2 buffer (`alloc`, fast unsorted).
 #[cfg(feature = "alloc")]
 pub fn from_wire_value(wire_bytes: &[u8]) -> Result<Vec<u8>> {
@@ -3406,8 +3500,8 @@ pub fn from_wire_canonical(wire_bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Sort an entire `fval4` buffer in place at the message level (every reachable `TAGGED`, `MAP`,
-/// and `SET` directory is sorted canonically and checked for duplicate keys; payload bytes never move,
-/// and swapped directory slots have their backward `rel_words` adjusted by `±Δpos`).
+/// and `SET` directory is sorted canonically and checked for duplicate keys; payload bytes and
+/// `dir_word`-relative backward offsets never move or require patching).
 ///
 /// Returns a [`Flat`] marked `sorted = true` (enabling O(log N) binary search on directories with
 /// `> 8` entries, and allowing [`Flat::to_wire`] to emit canonical Part 1 wire).
@@ -3547,6 +3641,7 @@ pub fn sort_in_place(buf: &mut [u8]) -> Result<Flat<'_>> {
         }
     }
 
+    Flat::from_bytes(buf)?.validate_canonical()?;
     let footer = read_word_buf(buf, n_words - 1) | ROOT_FLAG_SORTED;
     write_word_buf(buf, n_words - 1, footer);
     Flat::from_bytes(buf)
@@ -4003,11 +4098,17 @@ fn pack_bucket(fp: u32, dir_idx: usize, use_u16: bool) -> u32 {
 }
 
 #[inline]
-fn unpack_bucket(bucket: u32, use_u16: bool) -> (u32, usize) {
+fn unpack_bucket_checked(bucket: u32, use_u16: bool) -> Result<(u32, usize)> {
     if use_u16 {
-        (bucket >> 12, ((bucket & 0x0FFF) as usize) - 1)
+        let idx = ((bucket & 0x0FFF) as usize)
+            .checked_sub(1)
+            .ok_or(Error::Invalid)?;
+        Ok((bucket >> 12, idx))
     } else {
-        (bucket >> 24, ((bucket & 0x00FF_FFFF) as usize) - 1)
+        let idx = ((bucket & 0x00FF_FFFF) as usize)
+            .checked_sub(1)
+            .ok_or(Error::Invalid)?;
+        Ok((bucket >> 24, idx))
     }
 }
 
@@ -4074,7 +4175,7 @@ fn build_hash_table_in_slice(
                     if bucket == 0 {
                         break;
                     }
-                    let (bfp, cand_idx) = unpack_bucket(bucket, use_u16);
+                    let (bfp, cand_idx) = unpack_bucket_checked(bucket, use_u16)?;
                     if bfp == exp_fp {
                         if let Some(tag) = opt_tag {
                             if flat.word(dir_word + 2 * cand_idx)? == tag {
@@ -4116,7 +4217,7 @@ fn build_hash_table_in_slice(
                     }
                     break;
                 }
-                let (ex_fp, ex_idx) = unpack_bucket(bucket, use_u16);
+                let (ex_fp, ex_idx) = unpack_bucket_checked(bucket, use_u16)?;
                 let ex_h = if ck == ckind::TAGGED {
                     let tag = flat.word(dir_word + 2 * ex_idx)?;
                     hash_lookup_key(LookupKey::Uint(tag as u64), seed)
@@ -4357,7 +4458,9 @@ pub fn build_index_into_slice(data: &[u8], out: &mut [u8], opts: IndexOptions) -
     write_word_buf(out, trailer_word, data_words_u32);
     write_word_buf(out, trailer_word + 1, k as u32);
     write_word_buf(out, trailer_word + 2, ROOT_SLOT_AT_PREV | flags);
-    Ok((trailer_word + 3) * 4)
+    let total_bytes = (trailer_word + 3) * 4;
+    Flat::from_bytes_with_index(data, &out[..total_bytes])?.validate_all()?;
+    Ok(total_bytes)
 }
 
 /// Append a zero-heap `#![no_std]` Index Block directly after `buf[..used_len]`, returning the

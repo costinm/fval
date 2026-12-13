@@ -667,3 +667,38 @@ fn bench_wire_hash_index_vs_wire_linear_and_flat() {
         );
     }
 }
+
+#[test]
+fn get_index_i32_min_no_panic() {
+    let wire = [op::LIST, 0x01, 0x02, op::BREAK];
+    let iw = IndexedWire::unindexed(&wire).unwrap();
+    assert!(iw.root().unwrap().get_index(i32::MIN).unwrap().is_none());
+}
+
+#[test]
+fn forged_pow2_17_probe_cap_terminates_quickly() {
+    let wire = [op::MAP, 0x01, 0x02, op::BREAK];
+    let table_words = 1usize << 16; // pow2 = 17 => 131072 u16 buckets
+    let entry_words = 5usize;
+    let trailer_words = 4usize;
+    let total_words = table_words + entry_words + trailer_words;
+    let mut index = vec![0u8; total_words * 4];
+    for w in 0..table_words {
+        // Every u16 bucket points to rel=1 (the single entry 0x01:0x02) != key 99.
+        write_word(&mut index, w, 0x0001_0001);
+    }
+    let meta = (2u32 << 30) | (1u32 << 22) | (17u32 << 17); // MAP, MURMUR3_32, pow2=17
+    write_word(&mut index, table_words, 0); // container_off
+    write_word(&mut index, table_words + 1, 0); // table_word_off
+    write_word(&mut index, table_words + 2, 0); // seed
+    write_word(&mut index, table_words + 3, 1); // count = 1
+    write_word(&mut index, table_words + 4, meta);
+    write_word(&mut index, table_words + 5, wire.len() as u32);
+    write_word(&mut index, table_words + 6, 1); // dir_count
+    write_word(&mut index, table_words + 7, total_words as u32);
+    write_word(&mut index, table_words + 8, WIRE_INDEX_FOOTER);
+
+    let iw = IndexedWire::from_bytes(&wire, &index).unwrap();
+    assert_eq!(iw.root().unwrap().get_uint(99).unwrap_err(), Error::Invalid);
+    assert!(IndexedWire::from_bytes_validated(&wire, &index).is_err());
+}

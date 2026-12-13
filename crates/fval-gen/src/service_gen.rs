@@ -99,10 +99,10 @@ pub fn generate_service_rust(doc: &SchemaDoc, opts: &ServiceGenOptions) -> Resul
     }
 
     out.push_str(
-        "/// Status codes aligned with `fval` service dispatch conventions.\n\
+        "/// Status codes aligned with `frpc::status` conventions.\n\
          pub const OK: i32 = 0;\n\
          pub const ERR_ARG: i32 = -1;\n\
-         pub const ERR_UNSUPPORTED: i32 = -3;\n\
+         pub const ERR_UNSUPPORTED: i32 = -2;\n\
          pub const ERR_SIZE: i32 = -8;\n\
          pub const ERR_WIRE: i32 = -13;\n\n",
     );
@@ -139,9 +139,11 @@ pub fn generate_service_c(doc: &SchemaDoc, opts: &ServiceGenOptions) -> Result<S
     out.push_str(
         "#ifndef FVAL_STATUS_DEFINED\n\
          #define FVAL_STATUS_DEFINED\n\
+         #ifndef FVAL_OK\n\
          #define FVAL_OK 0\n\
+         #endif\n\
          #define FVAL_ERR_ARG (-1)\n\
-         #define FVAL_ERR_UNSUPPORTED (-3)\n\
+         #define FVAL_ERR_UNSUPPORTED (-2)\n\
          #define FVAL_ERR_SIZE (-8)\n\
          #define FVAL_ERR_WIRE (-13)\n\
          #endif /* FVAL_STATUS_DEFINED */\n\n",

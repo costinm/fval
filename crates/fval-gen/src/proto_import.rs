@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 
-use crate::api_schema::{
+use fval_schema::api_schema::{
     ComponentDef, EnumValueDef, ErrorDef, FieldDef, MapKeyKind, MethodDef, SCHEMA_FORMAT,
     SchemaDoc, ShapeDef, TypeDef, TypeKind,
 };
@@ -277,10 +277,10 @@ impl<'a> WireReader<'a> {
 }
 
 fn parse_file_descriptor_set(bytes: &[u8]) -> Result<Vec<ProtoFile>> {
-    if bytes.len() > crate::MAX_SCHEMA_FILE_BYTES {
+    if bytes.len() > fval_schema::MAX_SCHEMA_FILE_BYTES {
         bail!(
             "protobuf descriptor set exceeds {} byte limit",
-            crate::MAX_SCHEMA_FILE_BYTES
+            fval_schema::MAX_SCHEMA_FILE_BYTES
         );
     }
     if bytes.is_empty() {
@@ -1036,6 +1036,7 @@ fn field_from_proto(
                 key_f.field_type
             };
             match key_ft {
+                8 => map_key = Some(MapKeyKind::Bool),
                 9 => map_key = Some(MapKeyKind::String),
                 3 | 4 | 5 | 6 | 7 | 13 | 15 | 16 | 17 | 18 => {
                     map_key = Some(MapKeyKind::Int);
@@ -1045,7 +1046,7 @@ fn field_from_proto(
                     );
                 }
                 other => bail!(
-                    "protobuf map field {}: unsupported map key type {}; only string and integer keys are supported",
+                    "protobuf map field {}: unsupported map key type {}; only bool, string, and integer keys are supported",
                     f.name,
                     proto_type_label(other)
                 ),
@@ -2237,8 +2238,21 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_non_int_string_protobuf_map_keys() {
-        let bool_map_entry = pb_msg(|m| {
-            pb_str(m, 1, "FlagsEntry");
+        let mut m = pb_msg(|m| {
+            pb_bytes(
+                m,
+                2,
+                &pb_msg(|f| {
+                    pb_str(f, 1, "raw_map");
+                    pb_i32(f, 3, 1);
+                    pb_i32(f, 4, 3);
+                    pb_i32(f, 5, 11);
+                    pb_str(f, 6, "RawMapEntry");
+                }),
+            );
+        });
+        let bad_entry = pb_msg(|m| {
+            pb_str(m, 1, "RawMapEntry");
             pb_bytes(m, 7, &pb_msg(|opts| pb_u64(opts, 7, 1)));
             pb_bytes(
                 m,
@@ -2247,7 +2261,7 @@ mod tests {
                     pb_str(f, 1, "key");
                     pb_i32(f, 3, 1);
                     pb_i32(f, 4, 1);
-                    pb_i32(f, 5, 8); // bool map key -> unsupported
+                    pb_i32(f, 5, 12); // bytes map key -> unsupported in protobuf
                 }),
             );
             pb_bytes(
@@ -2261,8 +2275,17 @@ mod tests {
                 }),
             );
         });
-        let holder = pb_msg(|m| {
-            pb_str(m, 1, "Holder");
+        pb_bytes(&mut m, 3, &bad_entry);
+        let fd = pb_msg(|f| {
+            pb_str(f, 1, "test.proto");
+            pb_str(f, 2, "demo");
+            pb_bytes(f, 4, &m);
+        });
+        let fds = pb_msg(|s| pb_bytes(s, 1, &fd));
+        assert!(schema_doc_from_descriptor_set(&fds, None).is_err());
+
+        // map<bool, string> IS valid in Protobuf and imports cleanly.
+        let mut bool_holder = pb_msg(|m| {
             pb_bytes(
                 m,
                 2,
@@ -2271,16 +2294,43 @@ mod tests {
                     pb_i32(f, 3, 1);
                     pb_i32(f, 4, 3);
                     pb_i32(f, 5, 11);
-                    pb_str(f, 6, ".Holder.FlagsEntry");
+                    pb_str(f, 6, "FlagsEntry");
                 }),
             );
-            pb_bytes(m, 3, &bool_map_entry);
         });
-        let fds = pb_msg(|fds| {
-            pb_bytes(fds, 1, &pb_msg(|f| pb_bytes(f, 4, &holder)));
+        let bool_map_entry = pb_msg(|m| {
+            pb_str(m, 1, "FlagsEntry");
+            pb_bytes(m, 7, &pb_msg(|opts| pb_u64(opts, 7, 1)));
+            pb_bytes(
+                m,
+                2,
+                &pb_msg(|f| {
+                    pb_str(f, 1, "key");
+                    pb_i32(f, 3, 1);
+                    pb_i32(f, 4, 1);
+                    pb_i32(f, 5, 8); // bool map key -> valid
+                }),
+            );
+            pb_bytes(
+                m,
+                2,
+                &pb_msg(|f| {
+                    pb_str(f, 1, "value");
+                    pb_i32(f, 3, 2);
+                    pb_i32(f, 4, 1);
+                    pb_i32(f, 5, 9);
+                }),
+            );
         });
-        let err = schema_doc_from_descriptor_set(&fds, None).unwrap_err();
-        assert!(err.to_string().contains("unsupported map key type"));
+        pb_bytes(&mut bool_holder, 3, &bool_map_entry);
+        let fd2 = pb_msg(|f| {
+            pb_str(f, 1, "test.proto");
+            pb_str(f, 2, "demo");
+            pb_bytes(f, 4, &bool_holder);
+        });
+        let fds2 = pb_msg(|s| pb_bytes(s, 1, &fd2));
+        let imported = schema_doc_from_descriptor_set(&fds2, None).unwrap();
+        assert_eq!(imported.types[0].fields[0].map_key, Some(MapKeyKind::Bool));
     }
 
     #[test]

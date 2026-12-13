@@ -410,13 +410,13 @@ pub struct Routes {
     pub event_method: i32,
 }
 
-pub use fval::call::{Pending as LegacyPending, envelope, reserve, take};
+pub use frpc::call::{Pending as LegacyPending, envelope, reserve, take};
 
 /// CEL adapter for the transport-independent correlation state.
-pub struct LegacyCalls<const N: usize>(fval::call::PendingCalls<N>);
+pub struct LegacyCalls<const N: usize>(frpc::call::PendingCalls<N>);
 impl<const N: usize> Default for LegacyCalls<N> {
     fn default() -> Self {
-        Self(fval::call::PendingCalls::default())
+        Self(frpc::call::PendingCalls::default())
     }
 }
 impl<const N: usize> LegacyCalls<N> {
@@ -453,9 +453,9 @@ impl<const N: usize> LegacyCalls<N> {
         )
     }
 }
-/// Parse unique unsigned envelope fields, rejecting zero, unknown, and duplicate tags.
+/// Parse unsigned envelope fields (`1..N`) using last-value-wins, rejecting zero and out-of-range tags.
 pub fn fields<const N: usize>(data: &[u8]) -> Result<[Option<&[u8]>; N], Code> {
-    fval::call::fields::<N>(data).map_err(|_| Code::Malformed)
+    frpc::call::fields::<N>(data).map_err(|_| Code::Malformed)
 }
 /// Validate a live legacy response and encode its forwarding payload without consuming it.
 pub fn prepare<'a, const N: usize>(
@@ -466,7 +466,7 @@ pub fn prepare<'a, const N: usize>(
     out: &'a mut [u8],
     max_depth: u32,
 ) -> Result<&'a [u8], i32> {
-    fval::call::prepare(pending, id, now, input, out, |value| {
+    frpc::call::prepare(pending, id, now, input, out, |value| {
         crate::validate_data(value, max_depth).map_err(|_| ERR_ARG)
     })
 }

@@ -1,7 +1,7 @@
 # micro-cel
 
 A small CEL-inspired expression evaluator for embedded and host applications. It
-uses a compact CBOR expression format, not the standard CEL protobuf format.
+uses a compact `fval` Part 1 (`fval2`) expression format, not the standard CEL protobuf format.
 The crate is unpublished (`publish = false`); the program format and XIP
 integration are experimental, version 1, and are not a stable ABI.
 
@@ -20,7 +20,7 @@ For a repository-relative dependency, adjust the path to suit your project:
 micro-cel = { path = "../cel", features = ["translate"] }
 ```
 
-Translate a host expression into CBOR:
+Translate a host expression into `fval` wire bytes:
 
 ```rust
 use micro_cel::host::translate::{translate, Schema};
@@ -35,13 +35,13 @@ From `crates/cel`, compile an expression or compile and simulate programs:
 
 ```sh
 cargo run --features translate --bin celc -- '1 + 2'
-cargo run --features program-host --bin celc -- --program examples/programs/basic.toml -o program.cbor
+cargo run --features program-host --bin celc -- --program examples/programs/basic.toml -o program.fval
 cargo run --features program-host --bin celc -- --program examples/programs/interleaved.toml --run --responses examples/programs/responses.toml
 ```
 
 Without `-o`, `celc` prints hex, or base64 with `--base64`; `-o` writes raw
-CBOR. Expression input also supports `-s schema.txt` and `-f expression.cel`.
-Program input is TOML on the host; devices receive compiled CBOR. Simulation
+`fval` wire bytes. Expression input also supports `-s schema.txt` and `-f expression.cel`.
+Program input is TOML on the host; devices receive compiled `fval` bytes. Simulation
 uses virtual milliseconds and configured mock responses, not network calls.
 See the [program examples](examples/programs/).
 
@@ -59,9 +59,8 @@ lists, maps, selection, indexing, arithmetic, comparisons, logical operators,
 ternaries, and selected functions. String matching is byte-oriented; `size(text)` counts Unicode scalar values,
 while `size(bytes)` counts bytes. Byte literals support `\0` and `\xHH` as well as
 common escapes; text literals reject binary escapes. Doubles, comprehensions,
-and most CEL macros and types are unsupported. CBOR null is supported but
-CBOR undefined is not. Host defaults and smaller device limits bound inputs,
-containers, depth, nodes, and program resources; work is not fully metered.
+and most CEL macros and types are unsupported. Null (`0xF0` `NONE`) is supported, while floats, sets, `VEC`, and reserved opcodes are rejected. Host defaults and smaller device limits bound inputs,
+containers, depth, nodes, comparison/scan work, and program resources.
 The translator also caps parser recursion and generated AST depth at 128.
 One-shot evaluation stays heap-free with every feature combination.
 Mixed-type equality returns false, except that text and bytes with identical

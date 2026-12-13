@@ -26,6 +26,7 @@ pub fn from_proto(schema: &Schema, type_idx: u32, proto_bytes: &[u8]) -> Result<
 /// Convert a Part 2 `Flat` buffer into Protobuf binary wire bytes using `schema` and `type_idx`.
 pub fn to_proto(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Vec<u8>> {
     let flat = Flat::from_bytes(flat_bytes)?;
+    flat.validate_all()?;
     let mut out = Vec::new();
     encode_proto_msg(schema, type_idx, flat.root(), &mut out, 0)?;
     Ok(out)
@@ -65,22 +66,105 @@ fn get_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
 }
 
 #[inline]
-fn zigzag_enc(v: i64, bit64: bool) -> u64 {
+fn zigzag_enc(v: i64, bit64: bool) -> Result<u64> {
     if bit64 {
-        ((v << 1) ^ (v >> 63)) as u64
+        Ok(((v << 1) ^ (v >> 63)) as u64)
     } else {
-        let v32 = v as i32;
-        (((v32 << 1) ^ (v32 >> 31)) as u32) as u64
+        let v32 = i32::try_from(v).map_err(|_| ConvertError::Fval(fval::Error::Bounds))?;
+        Ok((((v32 << 1) ^ (v32 >> 31)) as u32) as u64)
     }
 }
 
 #[inline]
-fn zigzag_dec(v: u64, bit64: bool) -> i64 {
+fn zigzag_dec(v: u64, bit64: bool) -> Result<i64> {
     if bit64 {
-        ((v >> 1) as i64) ^ -((v & 1) as i64)
+        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
     } else {
-        let v32 = v as u32;
-        (((v32 >> 1) as i32) ^ -((v32 & 1) as i32)) as i64
+        let v32 = u32::try_from(v).map_err(|_| ConvertError::Fval(fval::Error::Bounds))?;
+        Ok((((v32 >> 1) as i32) ^ -((v32 & 1) as i32)) as i64)
+    }
+}
+
+#[inline]
+fn decode_proto_int(v: u64, bit64: bool) -> Result<i64> {
+    if bit64 {
+        Ok(v as i64)
+    } else if v <= u32::MAX as u64 {
+        Ok((v as i32) as i64)
+    } else {
+        let signed = v as i64;
+        if i32::try_from(signed).is_ok() {
+            Ok(signed)
+        } else {
+            Err(ConvertError::Fval(fval::Error::Bounds))
+        }
+    }
+}
+
+#[inline]
+fn decode_proto_uint(v: u64, bit64: bool) -> Result<u64> {
+    if bit64 || v <= u32::MAX as u64 {
+        Ok(v)
+    } else {
+        Err(ConvertError::Fval(fval::Error::Bounds))
+    }
+}
+
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+enum DedupProtoKey {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Bytes(Vec<u8>),
+}
+
+fn push_proto_dedup_key(
+    k: &DedupProtoKey,
+    b: &mut Builder<fval::flat::VecStorage, Vec<fval::flat::StagedSlot>>,
+) -> Result<()> {
+    match k {
+        DedupProtoKey::Bool(v) => Ok(b.bool(*v)?),
+        DedupProtoKey::Int(v) => Ok(b.i64(*v)?),
+        DedupProtoKey::Uint(v) => Ok(b.u64(*v)?),
+        DedupProtoKey::Bytes(v) => Ok(b.bytes(v)?),
+    }
+}
+
+fn decode_proto_map_key(key_ft: FieldType, key_bit64: bool, raw: RawField<'_>) -> Result<DedupProtoKey> {
+    match (key_ft, raw) {
+        (FieldType::Bool, RawField::Varint(v)) => Ok(DedupProtoKey::Bool(v != 0)),
+        (FieldType::Int, RawField::Varint(v)) => Ok(DedupProtoKey::Int(decode_proto_int(v, key_bit64)?)),
+        (FieldType::Sint, RawField::Varint(v)) => Ok(DedupProtoKey::Int(zigzag_dec(v, key_bit64)?)),
+        (FieldType::Uint, RawField::Varint(v)) => Ok(DedupProtoKey::Uint(decode_proto_uint(v, key_bit64)?)),
+        (FieldType::Fixed32, RawField::Fixed32(arr)) => {
+            Ok(DedupProtoKey::Uint(u32::from_le_bytes(arr) as u64))
+        }
+        (FieldType::Sfixed32, RawField::Fixed32(arr)) => {
+            Ok(DedupProtoKey::Int(i32::from_le_bytes(arr) as i64))
+        }
+        (FieldType::Fixed64, RawField::Fixed64(arr)) => {
+            Ok(DedupProtoKey::Uint(u64::from_le_bytes(arr)))
+        }
+        (FieldType::Sfixed64, RawField::Fixed64(arr)) => {
+            Ok(DedupProtoKey::Int(i64::from_le_bytes(arr)))
+        }
+        (FieldType::String, RawField::Len(s)) => {
+            let _ = std::str::from_utf8(s).map_err(|_| ConvertError::Utf8)?;
+            Ok(DedupProtoKey::Bytes(s.to_vec()))
+        }
+        (FieldType::Bytes, RawField::Len(s)) => Ok(DedupProtoKey::Bytes(s.to_vec())),
+        _ => Err(ConvertError::Proto(format!("invalid protobuf map key ({key_ft:?})"))),
+    }
+}
+
+fn default_proto_map_key(key_ft: FieldType) -> DedupProtoKey {
+    match key_ft {
+        FieldType::Bool => DedupProtoKey::Bool(false),
+        FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 => {
+            DedupProtoKey::Int(0)
+        }
+        FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => DedupProtoKey::Uint(0),
+        _ => DedupProtoKey::Bytes(Vec::new()),
     }
 }
 
@@ -210,28 +294,35 @@ fn decode_proto_field(
             .flags
             .map_key_ftype()?
             .ok_or_else(|| ConvertError::Schema("MAP flag missing key_ftype".into()))?;
-        b.begin_map()?;
+        let key_bit64 = f.flags.has(FieldFlags::KEY_BIT64);
+        // Protobuf map fields are last-wins per key; deduplicate entries cleanly so fval
+        // never receives duplicate map keys.
+        let mut dedup: Vec<(DedupProtoKey, Option<RawField<'_>>)> = Vec::new();
+        let mut key_pos: BTreeMap<DedupProtoKey, usize> = BTreeMap::new();
         for item in items {
             let RawField::Len(entry_bytes) = *item else {
                 return Err(ConvertError::Proto("map entry must be len-delimited".into()));
             };
             let entry = parse_raw_fields(entry_bytes)?;
-            let kf = FieldDef {
-                tag: 1,
-                name: String::new(),
-                ftype: key_ft,
-                flags: FieldFlags::NONE,
-                target: None,
-                defval: None,
-                meta: None,
-            };
-            if let Some(kvals) = entry.get(&1) {
-                decode_proto_scalar(schema, &kf, *kvals.last().unwrap(), b, depth + 1)?;
+            let k = if let Some(kvals) = entry.get(&1) {
+                decode_proto_map_key(key_ft, key_bit64, *kvals.last().unwrap())?
             } else {
-                push_default_scalar(key_ft, b)?;
+                default_proto_map_key(key_ft)
+            };
+            let v = entry.get(&2).and_then(|vals| vals.last().copied());
+            if let Some(&idx) = key_pos.get(&k) {
+                dedup[idx].1 = v;
+            } else {
+                let idx = dedup.len();
+                dedup.push((k.clone(), v));
+                key_pos.insert(k, idx);
             }
-            if let Some(vvals) = entry.get(&2) {
-                decode_proto_scalar(schema, f, *vvals.last().unwrap(), b, depth + 1)?;
+        }
+        b.begin_map()?;
+        for (k, v_opt) in dedup {
+            push_proto_dedup_key(&k, b)?;
+            if let Some(vraw) = v_opt {
+                decode_proto_scalar(schema, f, vraw, b, depth + 1)?;
             } else {
                 push_default_scalar(f.ftype, b)?;
             }
@@ -299,9 +390,11 @@ fn decode_packed_into_list(
     while pos < buf.len() {
         match f.ftype {
             FieldType::Bool => b.bool(get_varint(buf, &mut pos)? != 0)?,
-            FieldType::Int | FieldType::Enum => b.i64(get_varint(buf, &mut pos)? as i64)?,
-            FieldType::Sint => b.i64(zigzag_dec(get_varint(buf, &mut pos)?, bit64))?,
-            FieldType::Uint => b.u64(get_varint(buf, &mut pos)?)?,
+            FieldType::Int | FieldType::Enum => {
+                b.i64(decode_proto_int(get_varint(buf, &mut pos)?, bit64)?)?
+            }
+            FieldType::Sint => b.i64(zigzag_dec(get_varint(buf, &mut pos)?, bit64)?)?,
+            FieldType::Uint => b.u64(decode_proto_uint(get_varint(buf, &mut pos)?, bit64)?)?,
             FieldType::Fixed32 => {
                 let s = buf.get(pos..pos + 4).ok_or_else(|| ConvertError::Proto("trunc".into()))?;
                 pos += 4;
@@ -345,27 +438,27 @@ fn unpack_proto_packed(f: &FieldDef, stride: u32, buf: &[u8], out: &mut Vec<u8>)
         match (f.ftype, stride) {
             (FieldType::Bool, 1) => out.push(u8::from(get_varint(buf, &mut pos)? != 0)),
             (FieldType::Int | FieldType::Enum, 4) => {
-                let v = get_varint(buf, &mut pos)? as i32;
+                let v = decode_proto_int(get_varint(buf, &mut pos)?, false)? as i32;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Int, 8) => {
-                let v = get_varint(buf, &mut pos)? as i64;
+                let v = decode_proto_int(get_varint(buf, &mut pos)?, true)?;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Sint, 4) => {
-                let v = zigzag_dec(get_varint(buf, &mut pos)?, false) as i32;
+                let v = zigzag_dec(get_varint(buf, &mut pos)?, false)? as i32;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Sint, 8) => {
-                let v = zigzag_dec(get_varint(buf, &mut pos)?, true);
+                let v = zigzag_dec(get_varint(buf, &mut pos)?, true)?;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Uint, 4) => {
-                let v = get_varint(buf, &mut pos)? as u32;
+                let v = decode_proto_uint(get_varint(buf, &mut pos)?, false)? as u32;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Uint, 8) => {
-                let v = get_varint(buf, &mut pos)?;
+                let v = decode_proto_uint(get_varint(buf, &mut pos)?, true)?;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             (FieldType::Fixed32 | FieldType::Sfixed32 | FieldType::F32, 4) => {
@@ -396,21 +489,26 @@ fn push_packed_raw_item(
     match (f.ftype, stride, raw) {
         (FieldType::Bool, 1, RawField::Varint(v)) => out.push(u8::from(v != 0)),
         (FieldType::Int | FieldType::Enum, 4, RawField::Varint(v)) => {
-            out.extend_from_slice(&(v as i32).to_le_bytes());
+            let v32 = decode_proto_int(v, false)? as i32;
+            out.extend_from_slice(&v32.to_le_bytes());
         }
         (FieldType::Int, 8, RawField::Varint(v)) => {
-            out.extend_from_slice(&(v as i64).to_le_bytes());
+            out.extend_from_slice(&decode_proto_int(v, true)?.to_le_bytes());
         }
         (FieldType::Sint, 4, RawField::Varint(v)) => {
-            out.extend_from_slice(&(zigzag_dec(v, false) as i32).to_le_bytes());
+            let v32 = zigzag_dec(v, false)? as i32;
+            out.extend_from_slice(&v32.to_le_bytes());
         }
         (FieldType::Sint, 8, RawField::Varint(v)) => {
-            out.extend_from_slice(&zigzag_dec(v, true).to_le_bytes());
+            out.extend_from_slice(&zigzag_dec(v, true)?.to_le_bytes());
         }
         (FieldType::Uint, 4, RawField::Varint(v)) => {
-            out.extend_from_slice(&(v as u32).to_le_bytes());
+            let v32 = decode_proto_uint(v, false)? as u32;
+            out.extend_from_slice(&v32.to_le_bytes());
         }
-        (FieldType::Uint, 8, RawField::Varint(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (FieldType::Uint, 8, RawField::Varint(v)) => {
+            out.extend_from_slice(&decode_proto_uint(v, true)?.to_le_bytes());
+        }
         (FieldType::Fixed32 | FieldType::Sfixed32 | FieldType::F32, 4, RawField::Fixed32(b)) => {
             out.extend_from_slice(&b);
         }
@@ -432,9 +530,11 @@ fn decode_proto_scalar(
     let bit64 = f.flags.has(FieldFlags::BIT64);
     match (f.ftype, raw) {
         (FieldType::Bool, RawField::Varint(v)) => Ok(b.bool(v != 0)?),
-        (FieldType::Int | FieldType::Enum, RawField::Varint(v)) => Ok(b.i64(v as i64)?),
-        (FieldType::Sint, RawField::Varint(v)) => Ok(b.i64(zigzag_dec(v, bit64))?),
-        (FieldType::Uint, RawField::Varint(v)) => Ok(b.u64(v)?),
+        (FieldType::Int | FieldType::Enum, RawField::Varint(v)) => {
+            Ok(b.i64(decode_proto_int(v, bit64)?)?)
+        }
+        (FieldType::Sint, RawField::Varint(v)) => Ok(b.i64(zigzag_dec(v, bit64)?)?),
+        (FieldType::Uint, RawField::Varint(v)) => Ok(b.u64(decode_proto_uint(v, bit64)?)?),
         (FieldType::Fixed32, RawField::Fixed32(arr)) => Ok(b.u64(u32::from_le_bytes(arr) as u64)?),
         (FieldType::Sfixed32, RawField::Fixed32(arr)) => Ok(b.i64(i32::from_le_bytes(arr) as i64)?),
         (FieldType::Fixed64, RawField::Fixed64(arr)) => Ok(b.u64(u64::from_le_bytes(arr))?),
@@ -494,7 +594,11 @@ fn encode_proto_field(
             tag: 1,
             name: String::new(),
             ftype: key_ft,
-            flags: FieldFlags::NONE,
+            flags: if f.flags.has(FieldFlags::KEY_BIT64) {
+                FieldFlags::NONE.with(FieldFlags::BIT64)
+            } else {
+                FieldFlags::NONE
+            },
             target: None,
             defval: None,
             meta: None,
@@ -564,11 +668,11 @@ fn encode_packed_elem_proto(
         }
         (FieldType::Sint, 4) => {
             let v = i32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]) as i64;
-            put_varint(zigzag_enc(v, false), out);
+            put_varint(zigzag_enc(v, false)?, out);
         }
         (FieldType::Sint, 8) => {
             let v = i64::from_le_bytes(elem.try_into().unwrap());
-            put_varint(zigzag_enc(v, true), out);
+            put_varint(zigzag_enc(v, true)?, out);
         }
         (FieldType::Uint, 4) => {
             put_varint(u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]) as u64, out);
@@ -603,9 +707,21 @@ fn encode_proto_scalar(
             };
             put_varint(u64::from(b), out);
         }
-        FieldType::Int | FieldType::Enum => put_varint(val.as_i64()? as u64, out),
-        FieldType::Sint => put_varint(zigzag_enc(val.as_i64()?, bit64), out),
-        FieldType::Uint => put_varint(val.as_u64()?, out),
+        FieldType::Int | FieldType::Enum => {
+            let v = val.as_i64()?;
+            if !bit64 && i32::try_from(v).is_err() {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            put_varint(v as u64, out);
+        }
+        FieldType::Sint => put_varint(zigzag_enc(val.as_i64()?, bit64)?, out),
+        FieldType::Uint => {
+            let v = val.as_u64()?;
+            if !bit64 && u32::try_from(v).is_err() {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            put_varint(v, out);
+        }
         FieldType::Fixed32 => {
             let v = u32::try_from(val.as_u64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?;

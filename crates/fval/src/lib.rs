@@ -9,12 +9,9 @@
 #[cfg(any(feature = "alloc", test))]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-pub mod call;
 #[cfg(feature = "cbor")]
 pub mod cbor;
 pub mod compat;
-pub mod envelope;
 pub mod error;
 pub mod flat;
 pub mod path;

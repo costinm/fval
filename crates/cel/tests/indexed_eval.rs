@@ -601,7 +601,7 @@ fn validation_bounds_and_tamper_rejections() {
         assert_eq!(validate_flat_data(&f, MAX_VALUE_DEPTH), Err(Code::Malformed));
     }
 
-    // 6. Duplicate keys in unindexed IndexedWire and unsorted Flat -> Code::Malformed
+    // 6. Duplicate keys in unindexed IndexedWire and unsorted Flat use last-wins
     let dup_wire = enc_wire(|e| {
         e.map(|m| {
             m.u64(1)?;
@@ -611,10 +611,19 @@ fn validation_bounds_and_tamper_rejections() {
         })
     });
     let dup_iw = IndexedWire::unindexed(&dup_wire).unwrap();
-    assert_eq!(validate_indexed_wire_data(&dup_iw, MAX_VALUE_DEPTH), Err(Code::Malformed));
+    validate_indexed_wire_data(&dup_iw, MAX_VALUE_DEPTH).unwrap();
     let dup_fb = flat::from_wire_value(&dup_wire).unwrap();
     let dup_f = Flat::from_bytes(&dup_fb).unwrap();
-    assert_eq!(validate_flat_data(&dup_f, MAX_VALUE_DEPTH), Err(Code::Malformed));
+    validate_flat_data(&dup_f, MAX_VALUE_DEPTH).unwrap();
+
+    assert_eq!(
+        eval_indexed_wire(&ast_id1, &dup_iw, &mut scratch, &mut out, lim, &mut NoInvoke),
+        Ok(&[20][..])
+    );
+    assert_eq!(
+        eval_flat(&ast_id1, &dup_f, &mut scratch, &mut out, lim, &mut NoInvoke),
+        Ok(&[20][..])
+    );
 
     // 7. Tampered buckets in IndexedWire and Flat index blocks -> Code::Malformed
     let (_, valid_wire) = build_rich_vars_wire();

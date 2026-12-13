@@ -49,12 +49,15 @@ fn main() -> Result<()> {
     let mut out_proto = None;
     let mut out_proto_dir = None;
     let mut out_api_cbor_dir = None;
+    let mut out_schema_fval_dir = None;
+    let mut out_minimal_schema_dir = None;
     let mut out_schema_dir = None;
     let mut out_schema_fval = None;
     let mut out_rfc_cbor = None;
     let mut out_proto_bin = None;
     let mut out_fval_schema = None;
     let mut out_fval_options_proto = None;
+    let mut minimal = false;
     let mut out_c_rust = None;
     let mut out_c_header = None;
     let mut c_struct_all = false;
@@ -124,12 +127,15 @@ fn main() -> Result<()> {
             "--out-proto" => out_proto = Some(args.next().context("--out-proto requires a path")?),
             "--out-proto-dir" => out_proto_dir = Some(args.next().context("--out-proto-dir requires a directory path")?),
             "--out-api-cbor-dir" => out_api_cbor_dir = Some(args.next().context("--out-api-cbor-dir requires a directory path")?),
+            "--out-schema-fval-dir" => out_schema_fval_dir = Some(args.next().context("--out-schema-fval-dir requires a directory path")?),
+            "--out-minimal-schema-dir" => out_minimal_schema_dir = Some(args.next().context("--out-minimal-schema-dir requires a directory path")?),
             "--out-schema-dir" => out_schema_dir = Some(args.next().context("--out-schema-dir requires a directory path")?),
-            "--out-schema-fval" => out_schema_fval = Some(args.next().context("--out-schema-fval requires a path")?),
+            "--out-schema-fval" | "--out-full-schema" => out_schema_fval = Some(args.next().context("--out-schema-fval requires a path")?),
             "--out-rfc-cbor" => out_rfc_cbor = Some(args.next().context("--out-rfc-cbor requires a path")?),
             "--out-proto-bin" => out_proto_bin = Some(args.next().context("--out-proto-bin requires a path")?),
-            "--out-fval-schema" => out_fval_schema = Some(args.next().context("--out-fval-schema requires a path")?),
+            "--out-fval-schema" | "--out-minimal-schema" => out_fval_schema = Some(args.next().context("--out-minimal-schema requires a path")?),
             "--out-fval-options-proto" => out_fval_options_proto = Some(args.next().context("--out-fval-options-proto requires a path")?),
+            "--minimal" => minimal = true,
             "--out-c-rust" => out_c_rust = Some(args.next().context("--out-c-rust requires a path")?),
             "--out-c-header" => out_c_header = Some(args.next().context("--out-c-header requires a path")?),
             "--c-struct-all" => c_struct_all = true,
@@ -178,7 +184,7 @@ fn main() -> Result<()> {
             "--help" | "-h" => {
                 println!(
                     "fval-gen [--in INPUT | --proto FILE.proto | --proto-bin FILE.pb | --schema schema.fval | --rust mod.rs | --api-json api.json | --api API.md | --tools tools.json] [OUTPUTS...] [--check]\n\
-                     Hub outputs: --out-schema-fval FILE.fval --out-proto FILE.proto --out-proto-bin FILE.pb --out-rfc-cbor FILE.cbor --out-fval-schema FILE.fval [--root-type NAME] --out-fval-options-proto fval.proto --out-c-rust FILE.rs --out-c-header FILE.h [--c-struct-all] --out-service-rust FILE.rs --out-service-c FILE.h [--no-vtable] [--no-async] [--methods a,b] --out-api API.md\n\
+                     Hub outputs: --out-schema-fval FILE.fval [--minimal] --out-minimal-schema FILE.fval [--root-type NAME] --out-proto FILE.proto --out-proto-bin FILE.pb --out-rfc-cbor FILE.cbor --out-fval-options-proto fval.proto --out-c-rust FILE.rs --out-c-header FILE.h [--c-struct-all] --out-service-rust FILE.rs --out-service-c FILE.h [--no-vtable] [--no-async] [--methods a,b] --out-api API.md --out-schema-fval-dir DIR --out-minimal-schema-dir DIR\n\
                      Legacy/build outputs: --out-tools tools.json --out-schema schema.json --out-ids ids.rs --out-specs specs.rs --out-component comp.rs --out-rust api.rs [--rust-tags] --out-rust-cbor codec.rs --out-manifest API.manifest [--autostart REQ] --out-api-json api.json --out-api-cbor api.cbor --out-proto-dir DIR --out-api-cbor-dir DIR --out-schema-dir DIR [--java-package p] --out-java MeshApi.java\n\
                      Special modes: --vtable-conf ... --tables-json ... --xip-types ... --out-xip-vtable ... --out-xip-module ..."
                 );
@@ -189,7 +195,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = &out_fval_options_proto {
-        write_or_check(path, fval_schema::FVAL_OPTIONS_PROTO, check)?;
+        write_or_check(path, fval_gen::FVAL_OPTIONS_PROTO, check)?;
         if input_auto.is_none()
             && api.is_none()
             && proto_in.is_none()
@@ -454,6 +460,8 @@ fn main() -> Result<()> {
                 out_proto: out_proto.as_deref(),
                 out_proto_dir: out_proto_dir.as_deref(),
                 out_api_cbor_dir: out_api_cbor_dir.as_deref(),
+                out_schema_fval_dir: out_schema_fval_dir.as_deref(),
+                out_minimal_schema_dir: out_minimal_schema_dir.as_deref(),
                 out_schema_dir: out_schema_dir.as_deref(),
                 schema_service: schema_service.as_deref(),
                 schema_version: schema_version.as_deref(),
@@ -462,6 +470,7 @@ fn main() -> Result<()> {
                 out_rfc_cbor: out_rfc_cbor.as_deref(),
                 out_proto_bin: out_proto_bin.as_deref(),
                 out_fval_schema: out_fval_schema.as_deref(),
+                minimal,
                 out_c_rust: out_c_rust.as_deref(),
                 out_c_header: out_c_header.as_deref(),
                 c_struct_all,
@@ -480,15 +489,15 @@ fn main() -> Result<()> {
     // Hub mode: non-Markdown input -> canonical SchemaDoc -> bridged ApiMethods + all outputs.
     let mut doc = if let Some(path) = proto_in {
         let src = std::fs::read_to_string(&path)?;
-        SchemaDoc::from_proto(&path, &src)?
+        fval_gen::proto_import::schema_doc_from_proto(&path, &src, component.as_deref())?
     } else if let Some(path) = proto_bin_in {
         let bytes = std::fs::read(&path)?;
-        SchemaDoc::from_proto_descriptor_set(&bytes, component.as_deref())?
+        fval_gen::proto_import::schema_doc_from_descriptor_set(&bytes, component.as_deref())?
     } else if let Some(path) = schema_in {
         let bytes = std::fs::read(&path)?;
         if let Ok(d) = SchemaDoc::decode_fval(&bytes) {
             d
-        } else if let Ok(d) = SchemaDoc::decode_rfc_cbor(&bytes) {
+        } else if let Ok(d) = fval_gen::decode_schema_rfc_cbor(&bytes) {
             d
         } else {
             let v: serde_json::Value = serde_json::from_slice(&bytes)
@@ -556,6 +565,8 @@ fn main() -> Result<()> {
             out_proto: out_proto.as_deref(),
             out_proto_dir: out_proto_dir.as_deref(),
             out_api_cbor_dir: out_api_cbor_dir.as_deref(),
+            out_schema_fval_dir: out_schema_fval_dir.as_deref(),
+            out_minimal_schema_dir: out_minimal_schema_dir.as_deref(),
             out_schema_dir: out_schema_dir.as_deref(),
             schema_service: schema_service.as_deref(),
             schema_version: schema_version.as_deref(),
@@ -564,6 +575,7 @@ fn main() -> Result<()> {
             out_rfc_cbor: out_rfc_cbor.as_deref(),
             out_proto_bin: out_proto_bin.as_deref(),
             out_fval_schema: out_fval_schema.as_deref(),
+            minimal,
             out_c_rust: out_c_rust.as_deref(),
             out_c_header: out_c_header.as_deref(),
             c_struct_all,
@@ -598,6 +610,8 @@ struct OutOpts<'a> {
     out_proto: Option<&'a str>,
     out_proto_dir: Option<&'a str>,
     out_api_cbor_dir: Option<&'a str>,
+    out_schema_fval_dir: Option<&'a str>,
+    out_minimal_schema_dir: Option<&'a str>,
     out_schema_dir: Option<&'a str>,
     schema_service: Option<&'a str>,
     schema_version: Option<&'a str>,
@@ -606,6 +620,7 @@ struct OutOpts<'a> {
     out_rfc_cbor: Option<&'a str>,
     out_proto_bin: Option<&'a str>,
     out_fval_schema: Option<&'a str>,
+    minimal: bool,
     out_c_rust: Option<&'a str>,
     out_c_header: Option<&'a str>,
     c_struct_all: bool,
@@ -703,18 +718,23 @@ fn emit_method_outputs(
         if let Some(val) = api_val {
             write_or_check(path, &api_proto(val), o.check)?;
         } else if let Some(d) = hub_doc {
-            write_or_check(path, &d.to_proto(), o.check)?;
+            write_or_check(path, &fval_gen::proto_export::schema_doc_to_proto(d), o.check)?;
         }
     }
     if let Some(path) = o.out_schema_fval
         && let Some(d) = hub_doc
     {
-        write_or_check_bytes(path, &d.encode_fval()?, o.check)?;
+        let doc = if o.minimal {
+            std::borrow::Cow::Owned(d.strip_docs())
+        } else {
+            std::borrow::Cow::Borrowed(d)
+        };
+        write_or_check_bytes(path, &doc.encode_fval()?, o.check)?;
     }
     if let Some(path) = o.out_rfc_cbor
         && let Some(d) = hub_doc
     {
-        write_or_check_bytes(path, &d.encode_rfc_cbor()?, o.check)?;
+        write_or_check_bytes(path, &fval_gen::encode_schema_rfc_cbor(d)?, o.check)?;
     }
     if let Some(path) = o.out_proto_bin
         && let Some(d) = hub_doc
@@ -730,16 +750,19 @@ fn emit_method_outputs(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("schema.proto");
-        write_or_check_bytes(path, &exported.to_proto_descriptor_set(stem)?, o.check)?;
+        write_or_check_bytes(
+            path,
+            &fval_gen::proto_binary::schema_doc_to_descriptor_set(&exported, stem)?,
+            o.check,
+        )?;
     }
     if let Some(path) = o.out_fval_schema
         && let Some(d) = hub_doc
     {
-        let fv_schema = d.to_fval_schema(o.root_type_name)?;
-        let mut enc = fval::wire::Encoder::to_vec();
-        fv_schema.encode_wire(&mut enc).map_err(|e| anyhow::anyhow!("encode fval::schema: {e:?}"))?;
-        let flat = fval::flat::from_wire_value(&enc.finish_vec())
-            .map_err(|e| anyhow::anyhow!("flatten fval::schema: {e:?}"))?;
+        let fv_schema = d.to_minimal_fval_schema(o.root_type_name)?;
+        let flat = fv_schema
+            .encode_flat()
+            .map_err(|e| anyhow::anyhow!("encode minimal fval::schema: {e:?}"))?;
         write_or_check_bytes(path, &flat, o.check)?;
     }
     if let Some(path) = o.out_c_rust
@@ -780,7 +803,13 @@ fn emit_method_outputs(
             write_or_check(path, &generate_service_c(d, &svc_opts)?, o.check)?;
         }
     }
-    if let Some(dir) = o.out_api_cbor_dir {
+    for (dir_opt, file_name) in [
+        (o.out_api_cbor_dir, "api.cbor"),
+        (o.out_schema_fval_dir, "schema.fval"),
+    ] {
+        let Some(dir) = dir_opt else {
+            continue;
+        };
         let mut by_component: std::collections::BTreeMap<String, Vec<_>> =
             std::collections::BTreeMap::new();
         for method in methods {
@@ -790,19 +819,53 @@ fn emit_method_outputs(
                 .push(method.clone());
         }
         for (comp, comp_methods) in by_component {
-            let out_path = Path::new(&dir).join(&comp).join("api.cbor");
+            let out_path = Path::new(dir).join(&comp).join(file_name);
             let bytes = if api_val.is_none()
                 && let Some(d) = hub_doc
             {
                 let mut sub = d.clone();
                 sub.components.retain(|c| c.name == comp);
                 sub.methods.retain(|m| m.component == comp);
+                let sub = if o.minimal { sub.strip_docs() } else { sub };
                 sub.encode_fval()?
             } else {
                 let generated = api_json(&comp_methods, docs, catalog)?;
                 api_cbor(&generated)
             };
             write_or_check_bytes(&out_path.to_string_lossy(), &bytes, o.check)?;
+        }
+    }
+    if let Some(dir) = o.out_minimal_schema_dir
+        && let Some(d) = hub_doc
+    {
+        let mut by_component: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for method in methods {
+            by_component.insert(method.component.clone());
+        }
+        for c in &d.components {
+            if !c.name.is_empty() {
+                by_component.insert(c.name.clone());
+            }
+        }
+        if by_component.is_empty() {
+            let flat = d
+                .to_minimal_fval_schema(o.root_type_name)?
+                .encode_flat()
+                .map_err(|e| anyhow::anyhow!("encode minimal fval::schema: {e:?}"))?;
+            let out_path = Path::new(dir).join("schema.min.fval");
+            write_or_check_bytes(&out_path.to_string_lossy(), &flat, o.check)?;
+        } else {
+            for comp in by_component {
+                let mut sub = d.clone();
+                sub.components.retain(|c| c.name == comp);
+                sub.methods.retain(|m| m.component == comp);
+                let flat = sub
+                    .to_minimal_fval_schema(o.root_type_name)?
+                    .encode_flat()
+                    .map_err(|e| anyhow::anyhow!("encode minimal fval::schema: {e:?}"))?;
+                let out_path = Path::new(dir).join(&comp).join("schema.min.fval");
+                write_or_check_bytes(&out_path.to_string_lossy(), &flat, o.check)?;
+            }
         }
     }
     if let Some(dir) = o.out_proto_dir {
@@ -822,7 +885,7 @@ fn emit_method_outputs(
                 let mut sub = d.clone();
                 sub.components.retain(|c| c.name == comp);
                 sub.methods.retain(|m| m.component == comp);
-                sub.to_proto()
+                fval_gen::proto_export::schema_doc_to_proto(&sub)
             } else {
                 let generated = api_json(&comp_methods, docs, catalog)?;
                 api_proto(&generated)

@@ -105,7 +105,7 @@ fn rust_to_schema_fval_proto_pb_rfc_cbor_markdown_round_trip() {
     assert_eq!(cfg.fields[1].options["c"]["max_len"], 32);
 
     // .proto export -> protox-parse import
-    let proto = doc.to_proto();
+    let proto = fval_gen::proto_export::schema_doc_to_proto(&doc);
     assert!(proto.contains("option (fval.c_prefix) = \"xip_ble_\";"));
     assert!(proto.contains("option (fval.c_struct) = true;"));
     assert!(proto.contains("option (fval.c_size_field) = true;"));
@@ -113,16 +113,16 @@ fn rust_to_schema_fval_proto_pb_rfc_cbor_markdown_round_trip() {
     assert!(proto.contains("(fval.max_len) = 32"));
     assert!(proto.contains("option (fval.timeout) = \"5s\";"));
 
-    let from_proto = SchemaDoc::from_proto("ble.proto", &proto).unwrap();
+    let from_proto = fval_gen::proto_import::schema_doc_from_proto("ble.proto", &proto, None).unwrap();
     // FileDescriptorSet binary round-trip
-    let pb = from_proto.to_proto_descriptor_set("ble.proto").unwrap();
-    let from_pb = SchemaDoc::from_proto_descriptor_set(&pb, None).unwrap();
+    let pb = fval_gen::proto_binary::schema_doc_to_descriptor_set(&from_proto, "ble.proto").unwrap();
+    let from_pb = fval_gen::proto_import::schema_doc_from_descriptor_set(&pb, None).unwrap();
     // schema.fval binary round-trip
     let fval_bytes = from_pb.encode_fval().unwrap();
     let from_fval = SchemaDoc::decode_fval(&fval_bytes).unwrap();
     // RFC 8949 CBOR round-trip
-    let rfc_cbor = from_fval.encode_rfc_cbor().unwrap();
-    let from_cbor = SchemaDoc::decode_rfc_cbor(&rfc_cbor).unwrap();
+    let rfc_cbor = fval_gen::encode_schema_rfc_cbor(&from_fval).unwrap();
+    let from_cbor = fval_gen::decode_schema_rfc_cbor(&rfc_cbor).unwrap();
 
     // API.md projection round-trips through legacy parse_api_markdown & document::scan!
     let md = schema_doc_to_markdown(&from_cbor);
@@ -286,14 +286,16 @@ int main(void) {{
     assert(d2.mode == 1);
     assert(d2.meta.channel == 11 && d2.meta.tx_power == 20);
 
-    /* 4. Reject duplicate tag */
+    /* 4. Duplicate tag uses last-wins */
     uint8_t dup_frame[] = {{
         0xF4,
         0x01, 0x86, 1,2,3,4,5,6,
-        0x01, 0x86, 1,2,3,4,5,6,
+        0x01, 0x86, 9,8,7,6,5,4,
         0xFF
     }};
-    assert(xip_ble_adv_config_decode_fval(&d2, dup_frame, sizeof(dup_frame)) != 0);
+    assert(xip_ble_adv_config_decode_fval(&d2, dup_frame, sizeof(dup_frame)) == 0);
+    assert(d2.addr[0] == 9 && d2.addr[1] == 8 && d2.addr[2] == 7 &&
+           d2.addr[3] == 6 && d2.addr[4] == 5 && d2.addr[5] == 4);
 
     /* 5. Reject missing required field (tag 1 absent) */
     uint8_t missing_req[] = {{
@@ -370,6 +372,7 @@ fn cli_hub_round_trips_rust_schema_fval_proto_pb_rfc_cbor_c_and_markdown() {
     let c_rust_path = temp.path().join("ble_c.rs");
     let c_hdr_path = temp.path().join("ble_c.h");
     let md_path = temp.path().join("API.md");
+    let schema_fval_dir = temp.path().join("schemas_out");
 
     std::fs::write(&rs_path, SAMPLE_RUST_API).unwrap();
 
@@ -395,7 +398,7 @@ fn cli_hub_round_trips_rust_schema_fval_proto_pb_rfc_cbor_c_and_markdown() {
     let decoded = SchemaDoc::decode_fval(&fval_bytes).unwrap();
     assert_eq!(decoded.methods.len(), 2);
 
-    // 2. --in schema.fval -> .proto / .pb / RFC CBOR / fval::schema / C+Rust / API.md
+    // 2. --in schema.fval -> .proto / .pb / RFC CBOR / fval::schema / C+Rust / API.md / schema.fval dir
     let step2 = Command::new(bin)
         .args([
             "--in",
@@ -416,6 +419,8 @@ fn cli_hub_round_trips_rust_schema_fval_proto_pb_rfc_cbor_c_and_markdown() {
             c_hdr_path.to_str().unwrap(),
             "--out-api",
             md_path.to_str().unwrap(),
+            "--out-schema-fval-dir",
+            schema_fval_dir.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -426,14 +431,85 @@ fn cli_hub_round_trips_rust_schema_fval_proto_pb_rfc_cbor_c_and_markdown() {
     );
 
     let proto_src = std::fs::read_to_string(&proto_path).unwrap();
-    let from_proto = SchemaDoc::from_proto("ble.proto", &proto_src).unwrap();
-    let from_pb =
-        SchemaDoc::from_proto_descriptor_set(&std::fs::read(&pb_path).unwrap(), None).unwrap();
-    let from_rfc =
-        SchemaDoc::decode_rfc_cbor(&std::fs::read(&rfc_cbor_path).unwrap()).unwrap();
+    let from_proto =
+        fval_gen::proto_import::schema_doc_from_proto("ble.proto", &proto_src, None).unwrap();
+    let from_pb = fval_gen::proto_import::schema_doc_from_descriptor_set(
+        &std::fs::read(&pb_path).unwrap(),
+        None,
+    )
+    .unwrap();
+    let from_rfc = fval_gen::decode_schema_rfc_cbor(&std::fs::read(&rfc_cbor_path).unwrap()).unwrap();
     let rt_methods = parse_api_markdown(&std::fs::read_to_string(&md_path).unwrap()).unwrap();
     let fv_schema_bytes = std::fs::read(&fval_schema_path).unwrap();
-    assert!(fval::flat::Flat::from_bytes(&fv_schema_bytes).is_ok());
+    let fv_flat = fval::flat::Flat::from_bytes(&fv_schema_bytes).unwrap();
+    let fv_decoded = fval::schema::Schema::decode_flat(fv_flat.root()).unwrap();
+    assert!(fv_decoded.root_type.is_some());
+
+    // Verify --minimal strips docs from full schema and --out-minimal-schema-dir writes compact schemas.
+    let stripped_path = temp.path().join("stripped.schema.fval");
+    let min_dir = temp.path().join("minimal_dir");
+    let min_step = Command::new(bin)
+        .args([
+            "--in",
+            fval_path.to_str().unwrap(),
+            "--minimal",
+            "--out-full-schema",
+            stripped_path.to_str().unwrap(),
+            "--out-minimal-schema-dir",
+            min_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(min_step.status.success());
+    let stripped_doc = SchemaDoc::decode_fval(&std::fs::read(&stripped_path).unwrap()).unwrap();
+    assert!(stripped_doc.methods[0].summary.is_empty());
+    assert!(stripped_doc.types[1].doc.is_none());
+    let min_comp_bytes = std::fs::read(min_dir.join("ble/schema.min.fval")).unwrap();
+    let min_comp = fval::schema::Schema::decode_flat(
+        fval::flat::Flat::from_bytes(&min_comp_bytes).unwrap().root(),
+    )
+    .unwrap();
+    assert!(!min_comp.types.is_empty());
+
+    let per_comp_fval = schema_fval_dir.join("ble/schema.fval");
+    assert!(per_comp_fval.is_file());
+    let per_comp_doc = SchemaDoc::decode_fval(&std::fs::read(&per_comp_fval).unwrap()).unwrap();
+    assert_eq!(per_comp_doc.format, fval_schema::SCHEMA_FORMAT);
+    assert_eq!(per_comp_doc.methods.len(), 2);
+
+    // 3. --api API.md --out-schema-fval-dir (Markdown path used by downstream asset generators)
+    let simple_md = temp.path().join("simple_API.md");
+    std::fs::write(
+        &simple_md,
+        "# `ble` API (12)\n\n## 1. `ping` — Ping\n\n### Response\n\n| Tag | Field | Type | Description |\n|---:|---|---|---|\n| 1 | `ok` | `bool` | Ok. |\n",
+    )
+    .unwrap();
+    let md_fval_dir = temp.path().join("md_schemas_out");
+    for check_flag in [false, true] {
+        let mut cmd = Command::new(bin);
+        if check_flag {
+            cmd.arg("--check");
+        }
+        let md_step = cmd
+            .args([
+                "--api",
+                simple_md.to_str().unwrap(),
+                "--out-schema-fval-dir",
+                md_fval_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            md_step.status.success(),
+            "cli --api --out-schema-fval-dir (check={check_flag}) failed: {}",
+            String::from_utf8_lossy(&md_step.stderr)
+        );
+    }
+    let md_per_comp_doc =
+        SchemaDoc::decode_fval(&std::fs::read(md_fval_dir.join("ble/schema.fval")).unwrap())
+            .unwrap();
+    assert_eq!(md_per_comp_doc.format, fval_schema::SCHEMA_FORMAT);
+    assert_eq!(md_per_comp_doc.methods.len(), 1);
 
     assert_eq!(from_proto.methods.len(), 2);
     assert_eq!(from_pb.methods.len(), 2);
@@ -441,4 +517,281 @@ fn cli_hub_round_trips_rust_schema_fval_proto_pb_rfc_cbor_c_and_markdown() {
     assert_eq!(rt_methods.len(), 2);
     assert!(std::fs::read_to_string(&c_rust_path).unwrap().contains("pub struct AdvConfig"));
     assert!(std::fs::read_to_string(&c_hdr_path).unwrap().contains("typedef struct xip_ble_adv_config"));
+}
+
+#[test]
+fn generated_c_and_rust_codecs_hardening_and_ident_sanitizing() {
+    use fval_gen::{ApiField, ApiMethod, ApiShape, java::java_api};
+    use std::path::{Path, PathBuf};
+
+    let doc = SchemaDoc::from_json_value(&serde_json::json!({
+        "format": fval_schema::SCHEMA_FORMAT,
+        "package": "demo.harden",
+        "methods": [],
+        "types": [
+            {
+                "kind": "enum",
+                "name": "Mode",
+                "values": [{"name": "OFF", "value": 0}, {"name": "ERR", "value": -5}]
+            },
+            {
+                "kind": "record",
+                "name": "Inner",
+                "options": {"c": {"struct": true}},
+                "fields": [
+                    {"tag": 1, "name": "a", "type": "u8", "required": true}
+                ]
+            },
+            {
+                "kind": "record",
+                "name": "Outer",
+                "options": {"c": {"struct": true}},
+                "fields": [
+                    {"tag": 1, "name": "self", "type": "u8", "required": true},
+                    {"tag": 2, "name": "struct", "type": "i8"},
+                    {"tag": 3, "name": "class", "type": "bool"},
+                    {"tag": 4, "name": "mode", "type": "Mode"},
+                    {"tag": 5, "name": "tail", "type": "Inner"}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let rust_code = generate_c_rust(&doc, false).unwrap();
+    let c_header = generate_c_header(&doc, false, Some("TEST_HARDEN_H")).unwrap();
+    assert!(rust_code.contains("pub self_: u8"));
+    assert!(!rust_code.contains("r#self"));
+    assert!(rust_code.contains("pub r#struct: i8"));
+    assert!(rust_code.contains("pub class: bool"));
+    assert!(c_header.contains("uint8_t self;"));
+    assert!(c_header.contains("int8_t struct_;"));
+    assert!(c_header.contains("uint8_t class_;"));
+
+    // Colliding member + `<field>_len` fails explicitly.
+    let colliding = SchemaDoc::from_json_value(&serde_json::json!({
+        "format": fval_schema::SCHEMA_FORMAT,
+        "package": "demo.collide",
+        "methods": [],
+        "types": [{
+            "kind": "record",
+            "name": "Bad",
+            "options": {"c": {"struct": true}},
+            "fields": [
+                {"tag": 1, "name": "x", "type": "bytes", "options": {"c": {"max_len": 8}}},
+                {"tag": 2, "name": "x_len", "type": "u8"}
+            ]
+        }]
+    }))
+    .unwrap();
+    assert!(generate_c_header(&colliding, false, None).is_err());
+    assert!(generate_c_rust(&colliding, false).is_err());
+
+    // Java generator boxes primitive repeated items cleanly (`List<Integer>`, not `List<int>`).
+    let java = java_api(
+        &[ApiMethod {
+            id: "demo.ports".into(),
+            component: "demo".into(),
+            method: "ports".into(),
+            summary: String::new(),
+            visibility: "public".into(),
+            component_index: None,
+            method_index: None,
+            ui_visibility: None,
+            execution: None,
+            recommended_timeout: None,
+            access: None,
+            tier: None,
+            rust_cbor: false,
+            errors: vec![],
+            request: ApiShape {
+                fields: vec![ApiField {
+                    name: "ports".into(),
+                    index: 1,
+                    value_type: "u32[]".into(),
+                    required: false,
+                    default: None,
+                    max: None,
+                }],
+                max_encoded_size: None,
+            },
+            response: ApiShape::default(),
+            row_types: vec![],
+        }],
+        Some("com.example"),
+        "DemoClient",
+    );
+    assert!(java.contains("List<Integer>"), "java={java}");
+    assert!(!java.contains("List<int>"), "java={java}");
+
+    // Compile & run C harness including BOTH generated header and `include/framed.h`.
+    std::fs::create_dir_all("/tmp/opencode").unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("c_review_")
+        .tempdir_in("/tmp/opencode")
+        .unwrap();
+    let h_path = temp.path().join("harden.h");
+    let c_path = temp.path().join("harness.c");
+    let c_bin = temp.path().join("harness");
+    std::fs::write(&h_path, &c_header).unwrap();
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+
+    let c_src = format!(
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "framed.h"
+#include "{h_file}"
+
+int main(void) {{
+    outer_t out;
+    /* 1. Truncated input rejected */
+    const uint8_t trunc[] = {{ 0xF4, 0x01 }};
+    assert(outer_decode_fval(&out, trunc, sizeof(trunc)) != 0);
+
+    /* 2. Non-minimal integer (UINT_1 for value 5) rejected */
+    const uint8_t nonmin[] = {{ 0xF4, 0x01, 0xE0, 0x05, 0xFF }};
+    assert(outer_decode_fval(&out, nonmin, sizeof(nonmin)) != 0);
+
+    /* 3. Tag 0 rejected */
+    const uint8_t tag0[] = {{ 0xF4, 0x00, 0x01, 0xFF }};
+    assert(outer_decode_fval(&out, tag0, sizeof(tag0)) != 0);
+
+    /* 4. Unknown VEC (tag 99) with stride == 0 rejected by skip */
+    const uint8_t vec0[] = {{ 0xF4, 0x01, 0x01, 0x63, 0xF5, 0x00, 0x00, 0xFF }};
+    assert(outer_decode_fval(&out, vec0, sizeof(vec0)) != 0);
+
+    /* 5. Narrowing integer overflow rejected (u8 = 256, i8 = 128) */
+    const uint8_t u8_oob[] = {{ 0xF4, 0x01, 0xE1, 0x00, 0x01, 0xFF }};
+    assert(outer_decode_fval(&out, u8_oob, sizeof(u8_oob)) != 0);
+    const uint8_t i8_oob[] = {{ 0xF4, 0x01, 0x01, 0x02, 0xE0, 0x80, 0xFF }};
+    assert(outer_decode_fval(&out, i8_oob, sizeof(i8_oob)) != 0);
+
+    /* 6. Nested struct as LAST field followed by BREAK succeeds */
+    const uint8_t valid_nested_last[] = {{
+        0xF4,
+        0x01, 0x09,
+        0x02, 0xD2,
+        0x03, 0xFA,
+        0x04, 0xD4,
+        0x05, 0xF4, 0x01, 0x4D, 0xFF,
+        0xFF
+    }};
+    assert(outer_decode_fval(&out, valid_nested_last, sizeof(valid_nested_last)) == 0);
+    assert(out.self == 9);
+    assert(out.struct_ == -3);
+    assert(out.class_ == 1);
+    assert(out.mode == -5);
+    assert(out.tail.a == 77);
+
+    /* Verify framed.h compiles cleanly alongside generated header */
+    fval_item item;
+    fval_r r = {{ valid_nested_last, sizeof(valid_nested_last) }};
+    assert(fval_next(&r, &item) == FVAL_OK);
+    assert(item.type == FVAL_TAGGED);
+    return 0;
+}}
+"#,
+        h_file = h_path.display(),
+    );
+    std::fs::write(&c_path, c_src).unwrap();
+
+    let cc = ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|b| Command::new(b).arg("--version").output().is_ok())
+        .expect("C compiler required");
+    let cc_out = Command::new(cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&include_dir)
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&c_bin)
+        .output()
+        .unwrap();
+    assert!(
+        cc_out.status.success(),
+        "C11 compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let c_run = Command::new(&c_bin).output().unwrap();
+    assert!(c_run.status.success(), "C11 harness failed");
+
+    // Compile & run generated Rust codec against the built libfval rlib.
+    let exe = std::env::current_exe().unwrap();
+    let deps_dir = exe.parent().unwrap().to_path_buf();
+    let profile_parent = deps_dir.parent().and_then(|p| p.parent());
+    let triple = profile_parent
+        .filter(|p| !p.join("CACHEDIR.TAG").exists())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| n.matches('-').count() >= 2)
+        .map(str::to_owned);
+    let mut rlibs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("rlib")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "libfval.rlib" || n.starts_with("libfval-"))
+        })
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    rlibs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let fval_rlib = rlibs.pop().expect("libfval rlib").1;
+
+    let rs_path = temp.path().join("harden_rs.rs");
+    let rs_bin = temp.path().join("harden_rs_bin");
+    let driver = format!(
+        "{rust_code}\n\
+fn main() {{\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x01]).is_err());\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x01, 0xE0, 0x05, 0xFF]).is_err());\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x00, 0x01, 0xFF]).is_err());\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x01, 0x01, 0x63, 0xF5, 0x00, 0x00, 0xFF]).is_err());\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x01, 0xE1, 0x00, 0x01, 0xFF]).is_err());\n\
+    assert!(Outer::decode_fval(&[0xF4, 0x01, 0x01, 0x02, 0xE0, 0x80, 0xFF]).is_err());\n\
+    let valid = [0xF4, 0x01, 0x09, 0x02, 0xD2, 0x03, 0xFA, 0x04, 0xD4, 0x05, 0xF4, 0x01, 0x4D, 0xFF, 0xFF];\n\
+    let dec = Outer::decode_fval(&valid).unwrap();\n\
+    assert_eq!(dec.self_, 9);\n\
+    assert_eq!(dec.r#struct, -3);\n\
+    assert!(dec.class);\n\
+    assert_eq!(dec.mode, -5);\n\
+    assert_eq!(dec.tail.a, 77);\n\
+    let mut enc = [0u8; 128];\n\
+    let n = dec.encode_fval(&mut enc).unwrap();\n\
+    let rt = Outer::decode_fval(&enc[..n]).unwrap();\n\
+    assert_eq!(rt.tail.a, 77);\n\
+    let dup = [0xF4, 0x01, 0x05, 0x01, 0x09, 0x02, 0xD2, 0xFF];\n\
+    let dec_dup = Outer::decode_fval(&dup).unwrap();\n\
+    assert_eq!(dec_dup.self_, 9);\n\
+    assert_eq!(dec_dup.r#struct, -3);\n\
+}}\n"
+    );
+    std::fs::write(&rs_path, driver).unwrap();
+    let mut rc = Command::new("rustc");
+    rc.args(["--edition", "2024", "--crate-type", "bin"]);
+    if let Some(t) = &triple {
+        rc.args(["--target", t]);
+    }
+    let rc_out = rc
+        .args([
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("fval={}", fval_rlib.display()),
+        ])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&rs_bin)
+        .output()
+        .unwrap();
+    assert!(
+        rc_out.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&rc_out.stderr)
+    );
+    let r_run = Command::new(&rs_bin).output().unwrap();
+    assert!(r_run.status.success(), "Rust codec harness failed");
 }

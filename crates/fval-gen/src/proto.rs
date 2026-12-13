@@ -13,5 +13,5 @@ pub fn api_proto(doc: &Value) -> String {
     {
         schema.package = Some(format!("mesh.{}", first_comp.name));
     }
-    schema.to_proto()
+    crate::proto_export::schema_doc_to_proto(&schema)
 }

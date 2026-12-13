@@ -431,13 +431,16 @@ fn write_bucket_u16(out: &mut [u8], table_word_off: usize, slot: usize, val: u16
     write_word(out, word_idx, w)
 }
 
+const MAX_WIRE_PROBE: usize = 256;
+const MAX_WIRE_SEED_ATTEMPTS: u32 = 8;
+
 fn insert_bucket_entry(
     wire: &[u8],
     out: &mut [u8],
     entry: &WireDirEntry,
     key: &LookupKey<'_>,
     entry_off: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let rel = entry_off.checked_sub(entry.container_off).ok_or(Error::Bounds)?;
     if rel == 0 {
         return Err(Error::Bounds);
@@ -451,19 +454,24 @@ fn insert_bucket_entry(
         return Err(Error::Unsupported);
     }
     let rel_u16 = u16::try_from(rel).map_err(|_| Error::Bounds)?;
-    for step in 0..=mask {
+    let probe_limit = mask.min(MAX_WIRE_PROBE);
+    for step in 0..=probe_limit {
         let slot = (start + step) & mask;
         let cur = read_bucket_u16(out, entry.table_word_off, slot)?;
         if cur == 0 {
             write_bucket_u16(out, entry.table_word_off, slot, rel_u16)?;
-            return Ok(());
+            return Ok(true);
         }
         let existing_off = entry.container_off + cur as usize;
         if match_wire_key_at(wire, existing_off, key, exp_first)?.is_some() {
             return Err(Error::DuplicateKey);
         }
     }
-    Err(Error::BufFull)
+    if probe_limit < mask {
+        Ok(false)
+    } else {
+        Err(Error::BufFull)
+    }
 }
 
 /// Build a detached 4-byte-aligned hash Index Block for `wire` into caller-supplied `out`
@@ -701,92 +709,129 @@ pub fn build_index_into_slice(wire: &[u8], out: &mut [u8], opts: WireIndexOption
         tmp_start_word * 4..(tmp_start_word + dir_words) * 4,
         dir_start_word * 4,
     );
-    out[..total_table_words * 4].fill(0);
-
     // Pass 2: walk wire stream in pre-order (matching sorted directory entries in lockstep)
     // and insert every top-level entry of each indexed container into its hash bucket table.
-    let mut d = Decoder::new(wire);
-    let root_tok = d.next()?;
-    let mut root_frame = token_to_frame(root_tok, 0).ok_or(Error::Invalid)?;
-    let mut dir_cursor = 0usize;
-    let first_dir_off = read_word(out, dir_start_word)? as usize;
-    if first_dir_off == 0 {
-        root_frame.dir_idx = Some(0);
-        dir_cursor = 1;
-    }
-    stack[0] = root_frame;
-    depth = 1;
-    items = 1;
-
-    while depth > 0 {
-        let peek = d.peek_byte().ok_or(Error::NeedMore)?;
-        if peek == op::BREAK {
-            d.take(1)?;
-            depth -= 1;
-            continue;
-        }
-        if peek == op::EOM {
-            d.take(1)?;
-            break;
+    // Retry with bumped per-container seeds if linear probing ever exceeds `MAX_WIRE_PROBE`.
+    let mut attempt = 0u32;
+    'seed_retry: loop {
+        out[..total_table_words * 4].fill(0);
+        if attempt > 0 {
+            for i in 0..dir_count {
+                let w_off = dir_start_word + i * ENTRY_WORDS;
+                let mut entry = WireDirEntry::read_from(out, w_off)?;
+                entry.seed = entry.seed.wrapping_add(1);
+                entry.write_to(out, w_off)?;
+            }
         }
 
-        let entry_off = d.position();
-        items += 1;
-        let top_idx = depth - 1;
-        let dir_idx = stack[top_idx].dir_idx;
+        let mut d = Decoder::new(wire);
+        let root_tok = d.next()?;
+        let mut root_frame = token_to_frame(root_tok, 0).ok_or(Error::Invalid)?;
+        let mut dir_cursor = 0usize;
+        let first_dir_off = read_word(out, dir_start_word)? as usize;
+        if first_dir_off == 0 {
+            root_frame.dir_idx = Some(0);
+            dir_cursor = 1;
+        }
+        stack[0] = root_frame;
+        depth = 1;
+        items = 1;
 
-        match stack[top_idx].kind {
-            WalkKind::Set => {
-                let key = decode_wire_key(&mut d)?;
-                if let Some(di) = dir_idx {
-                    let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
-                    insert_bucket_entry(wire, out, &entry, &key, entry_off)?;
-                }
+        while depth > 0 {
+            let peek = d.peek_byte().ok_or(Error::NeedMore)?;
+            if peek == op::BREAK {
+                d.take(1)?;
+                depth -= 1;
+                continue;
             }
-            WalkKind::Map { expect_key: true } => {
-                let key = decode_wire_key(&mut d)?;
-                if let Some(di) = dir_idx {
-                    let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
-                    insert_bucket_entry(wire, out, &entry, &key, entry_off)?;
-                }
-                stack[top_idx].kind = WalkKind::Map { expect_key: false };
+            if peek == op::EOM {
+                d.take(1)?;
+                break;
             }
-            WalkKind::Tagged { expect_tag: true } => {
-                let tag = decode_wire_tag(&mut d)?;
-                if let Some(di) = dir_idx {
-                    let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
-                    insert_bucket_entry(wire, out, &entry, &LookupKey::Uint(tag as u64), entry_off)?;
-                }
-                stack[top_idx].kind = WalkKind::Tagged { expect_tag: false };
-            }
-            WalkKind::List
-            | WalkKind::Map { expect_key: false }
-            | WalkKind::Tagged { expect_tag: false } => {
-                if let WalkKind::Map { expect_key: false } = stack[top_idx].kind {
-                    stack[top_idx].kind = WalkKind::Map { expect_key: true };
-                } else if let WalkKind::Tagged { expect_tag: false } = stack[top_idx].kind {
-                    stack[top_idx].kind = WalkKind::Tagged { expect_tag: true };
-                }
-                let tok = d.next()?;
-                if let Some(mut child) = token_to_frame(tok, entry_off) {
-                    if dir_cursor < dir_count {
-                        let next_off = read_word(out, dir_start_word + dir_cursor * ENTRY_WORDS)? as usize;
-                        if next_off == entry_off {
-                            child.dir_idx = Some(dir_cursor);
-                            dir_cursor += 1;
+
+            let entry_off = d.position();
+            items += 1;
+            let top_idx = depth - 1;
+            let dir_idx = stack[top_idx].dir_idx;
+
+            match stack[top_idx].kind {
+                WalkKind::Set => {
+                    let key = decode_wire_key(&mut d)?;
+                    if let Some(di) = dir_idx {
+                        let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
+                        if !insert_bucket_entry(wire, out, &entry, &key, entry_off)? {
+                            attempt += 1;
+                            if attempt >= MAX_WIRE_SEED_ATTEMPTS {
+                                return Err(Error::Invalid);
+                            }
+                            continue 'seed_retry;
                         }
                     }
-                    stack[depth] = child;
-                    depth += 1;
-                } else if matches!(tok, Token::BeginChunkedBytes) {
-                    consume_chunked_bytes(&mut d, &mut items)?;
+                }
+                WalkKind::Map { expect_key: true } => {
+                    let key = decode_wire_key(&mut d)?;
+                    if let Some(di) = dir_idx {
+                        let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
+                        if !insert_bucket_entry(wire, out, &entry, &key, entry_off)? {
+                            attempt += 1;
+                            if attempt >= MAX_WIRE_SEED_ATTEMPTS {
+                                return Err(Error::Invalid);
+                            }
+                            continue 'seed_retry;
+                        }
+                    }
+                    stack[top_idx].kind = WalkKind::Map { expect_key: false };
+                }
+                WalkKind::Tagged { expect_tag: true } => {
+                    let tag = decode_wire_tag(&mut d)?;
+                    if let Some(di) = dir_idx {
+                        let entry = WireDirEntry::read_from(out, dir_start_word + di * ENTRY_WORDS)?;
+                        if !insert_bucket_entry(
+                            wire,
+                            out,
+                            &entry,
+                            &LookupKey::Uint(tag as u64),
+                            entry_off,
+                        )? {
+                            attempt += 1;
+                            if attempt >= MAX_WIRE_SEED_ATTEMPTS {
+                                return Err(Error::Invalid);
+                            }
+                            continue 'seed_retry;
+                        }
+                    }
+                    stack[top_idx].kind = WalkKind::Tagged { expect_tag: false };
+                }
+                WalkKind::List
+                | WalkKind::Map { expect_key: false }
+                | WalkKind::Tagged { expect_tag: false } => {
+                    if let WalkKind::Map { expect_key: false } = stack[top_idx].kind {
+                        stack[top_idx].kind = WalkKind::Map { expect_key: true };
+                    } else if let WalkKind::Tagged { expect_tag: false } = stack[top_idx].kind {
+                        stack[top_idx].kind = WalkKind::Tagged { expect_tag: true };
+                    }
+                    let tok = d.next()?;
+                    if let Some(mut child) = token_to_frame(tok, entry_off) {
+                        if dir_cursor < dir_count {
+                            let next_off = read_word(out, dir_start_word + dir_cursor * ENTRY_WORDS)? as usize;
+                            if next_off == entry_off {
+                                child.dir_idx = Some(dir_cursor);
+                                dir_cursor += 1;
+                            }
+                        }
+                        stack[depth] = child;
+                        depth += 1;
+                    } else if matches!(tok, Token::BeginChunkedBytes) {
+                        consume_chunked_bytes(&mut d, &mut items)?;
+                    }
                 }
             }
         }
-    }
 
-    if dir_cursor != dir_count {
-        return Err(Error::Invalid);
+        if dir_cursor != dir_count {
+            return Err(Error::Invalid);
+        }
+        break;
     }
 
     let trailer_word = dir_start_word + dir_words;
@@ -974,7 +1019,7 @@ impl<'a> IndexedWire<'a> {
         if entry.index_kind != wire_index_kind::WIRE_HASH_U16 {
             return Err(Error::Unsupported);
         }
-        for step in 0..=mask {
+        for step in 0..=mask.min(MAX_WIRE_PROBE) {
             let slot = (start + step) & mask;
             let rel = read_bucket_u16(self.index, entry.table_word_off, slot)?;
             if rel == 0 {
@@ -1396,7 +1441,7 @@ impl<'a> WireVal<'a> {
             index as usize
         } else {
             let total = self.len()?;
-            let back = (-index) as usize;
+            let back = index.unsigned_abs() as usize;
             if back > total {
                 return Ok(None);
             }
@@ -1439,15 +1484,16 @@ impl<'a> WireVal<'a> {
 
         let mut d = self.decoder();
         d.begin_tagged()?;
+        let mut last_val: Option<usize> = None;
         while !d.at_container_end() {
             let cur_tag = decode_wire_tag(&mut d)?;
             let val_off = d.position();
             if cur_tag == tag {
-                return Ok(Some(WireVal::at(self.parent, val_off)));
+                last_val = Some(val_off);
             }
             d.skip()?;
         }
-        Ok(None)
+        Ok(last_val.map(|val_off| WireVal::at(self.parent, val_off)))
     }
 
     fn get_map_key(&self, key: LookupKey<'_>) -> Result<Option<WireVal<'a>>> {
@@ -1471,15 +1517,16 @@ impl<'a> WireVal<'a> {
         let exp_first = expected_first_byte(&key);
         let mut d = self.decoder();
         d.begin_map()?;
+        let mut last_val: Option<usize> = None;
         while !d.at_container_end() {
             let key_off = d.position();
             if let Some(val_off) = match_wire_key_at(self.parent.wire, key_off, &key, exp_first)? {
-                return Ok(Some(WireVal::at(self.parent, val_off)));
+                last_val = Some(val_off);
             }
             let _ = decode_wire_key(&mut d)?;
             d.skip()?;
         }
-        Ok(None)
+        Ok(last_val.map(|val_off| WireVal::at(self.parent, val_off)))
     }
 
     fn contains_set_key(&self, key: LookupKey<'_>) -> Result<bool> {

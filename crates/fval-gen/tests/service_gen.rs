@@ -53,12 +53,12 @@ fn find_cc() -> &'static str {
 fn find_fval_rlib() -> (PathBuf, PathBuf, Option<String>) {
     let exe = std::env::current_exe().expect("current_exe");
     let deps_dir = exe.parent().expect("test deps dir").to_path_buf();
-    let triple = deps_dir
-        .parent()
-        .and_then(|p| p.parent())
+    let profile_parent = deps_dir.parent().and_then(|p| p.parent());
+    let triple = profile_parent
+        .filter(|p| !p.join("CACHEDIR.TAG").exists())
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .filter(|n| n.contains('-'))
+        .filter(|n| n.matches('-').count() >= 2)
         .map(str::to_owned);
     let mut matches: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&deps_dir)
         .expect("read deps dir")
@@ -110,7 +110,8 @@ fn compile_rust_lib(src_path: &Path, out_rlib: &Path) {
 
 #[test]
 fn proto_service_rust_and_c_full_and_gpu_modes() {
-    let doc = SchemaDoc::from_proto("demo.proto", SAMPLE_SERVICE_PROTO).unwrap();
+    let doc = fval_gen::proto_import::schema_doc_from_proto("demo.proto", SAMPLE_SERVICE_PROTO, None)
+        .unwrap();
 
     let full_opts = ServiceGenOptions {
         include_vtable: true,

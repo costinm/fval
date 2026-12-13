@@ -218,6 +218,7 @@ fn fields_to_api_fields(fields: &[FieldDef]) -> Vec<ApiField> {
                 let key = match mk {
                     MapKeyKind::String => "string",
                     MapKeyKind::Int => "int",
+                    MapKeyKind::Bool => "bool",
                 };
                 format!("map<{key}, {}>", f.field_type)
             } else if f.repeated && !f.field_type.ends_with("[]") {

@@ -1,21 +1,19 @@
-//! Owned, transport-independent component call correlations.
+//! Transport-independent component call correlation table.
 //!
-//! A portable `no_std` + `alloc` bridge for issuing component RPCs and correlating their replies.
-//! Callers supply a component, method, and encoded Part 1 (`fval::wire`) parameters; the bridge
-//! allocates a token, validates the incoming response against the pending call, and forwards a
-//! result or error event. Pending entries expire for slot cleanup; expiry does not itself send a
-//! timeout event. Transport limits may be lower than the bridge's caller-selected bounds.
+//! Portable `#![no_std]` + `alloc` correlation tracking for request/reply transports
+//! that lack native stream multiplexing. Callers provide monotonic millisecond clocks
+//! and encoded Part 1 (`fval::wire`) parameter items; the table allocates non-zero
+//! tokens, verifies reply envelopes against active slots, and keeps retry ownership intact.
 
 use alloc::vec;
-use crate::compat::{Item, Reader, Writer};
-use crate::wire::{Decoder as WireDecoder, Token, op};
+use fval::compat::{Item, Reader, Writer};
+use fval::wire::{Decoder as WireDecoder, Token, op};
 
-/// Invalid argument or malformed call/response envelope.
-pub const ERR_ARG: i32 = -1;
-/// Correlation table has no free/expired slot available.
-pub const ERR_BUSY: i32 = -5;
-/// Output buffer or payload exceeds size bounds.
-pub const ERR_SIZE: i32 = -8;
+pub use crate::status::{ERR_ARG, ERR_BUSY, ERR_SIZE};
+
+/// Fast-path stack buffer size in [`PendingCalls::invoke`] so typical small requests
+/// avoid heap allocation.
+const STACK_ENVELOPE_CAP: usize = 256;
 
 /// One in-flight component call correlation slot.
 #[derive(Clone, Copy)]
@@ -26,14 +24,14 @@ pub struct Pending {
     method: i32,
 }
 
-/// Transport-independent correlation table for legacy fire-and-forget calls.
+/// Transport-independent correlation table for bounded in-flight calls.
 pub struct PendingCalls<const N: usize> {
     pending: [Option<Pending>; N],
     next: u64,
 }
 
 impl<const N: usize> PendingCalls<N> {
-    /// Construct an empty [`PendingCalls`] correlation table with `N` slots.
+    /// Construct an empty [`PendingCalls`] correlation table with fixed capacity `N`.
     pub const fn new() -> Self {
         Self {
             pending: [None; N],
@@ -41,11 +39,11 @@ impl<const N: usize> PendingCalls<N> {
         }
     }
 
-    /// Reserve a correlation token, encode one call envelope, and send it via `send`.
+    /// Synchronously reserve a correlation token, encode one call envelope, and invoke `send`.
     ///
-    /// All clock/expiry arguments use monotonic milliseconds. `params` must encode exactly one
-    /// valid Part 1 wire item. If encoding or `send` returns a negative status, the reserved slot
-    /// is released immediately.
+    /// Uses a 256-byte stack scratch buffer to avoid heap allocation for typical calls,
+    /// falling back to a heap `Vec` only when `params` exceeds that threshold.
+    /// Rolls back the reserved slot immediately if encoding or `send` fails.
     pub fn invoke(
         &mut self,
         now: u64,
@@ -65,10 +63,18 @@ impl<const N: usize> PendingCalls<N> {
             method,
             expiry_ms,
         )?;
-        let mut buf = vec![0; capacity];
-        let rc = match envelope(&mut buf, component, method, token, params) {
-            Ok(data) => send(token, data),
-            Err(rc) => rc,
+        let rc = if capacity <= STACK_ENVELOPE_CAP {
+            let mut stack_buf = [0u8; STACK_ENVELOPE_CAP];
+            match envelope(&mut stack_buf, component, method, token, params) {
+                Ok(data) => send(token, data),
+                Err(rc) => rc,
+            }
+        } else {
+            let mut heap_buf = vec![0; capacity];
+            match envelope(&mut heap_buf, component, method, token, params) {
+                Ok(data) => send(token, data),
+                Err(rc) => rc,
+            }
         };
         if rc < 0 {
             take(&mut self.pending, token, now);
@@ -78,10 +84,11 @@ impl<const N: usize> PendingCalls<N> {
         }
     }
 
-    /// Validate a correlated response `input` against slot `id` at `now`, re-encode the validated
-    /// reply into `out`, and forward it with `send`.
+    /// Synchronously validate a correlated reply `input` against slot `id` at `now`,
+    /// re-encode the validated reply into `out`, and forward it via `send`.
     ///
-    /// Keeps the reservation active if `send` fails with a negative status so the caller can retry.
+    /// Preserves the pending slot when `send` returns a negative status so callers
+    /// can retry delivery without losing correlation state.
     pub fn forward(
         &mut self,
         id: u64,
@@ -109,8 +116,8 @@ impl<const N: usize> Default for PendingCalls<N> {
     }
 }
 
-/// Reserve an unused slot in `pending` expiring at `now.saturating_add(expiry)`, returning the
-/// non-zero correlation token (`1..2^62`).
+/// Reserve an unused or expired slot in `pending`, returning a non-zero token (`1..2^62`)
+/// below the CEL program-namespace bit.
 pub fn reserve<const N: usize>(
     pending: &mut [Option<Pending>; N],
     next: &mut u64,
@@ -142,7 +149,7 @@ pub fn reserve<const N: usize>(
     Ok(*next)
 }
 
-/// Remove the slot matching `token` and return `true` if it existed and had not expired at `now`.
+/// Remove the slot matching `token`, returning `true` only if it existed and was unexpired at `now`.
 pub fn take<const N: usize>(pending: &mut [Option<Pending>; N], token: u64, now: u64) -> bool {
     if let Some(slot) = pending
         .iter_mut()
@@ -153,8 +160,8 @@ pub fn take<const N: usize>(pending: &mut [Option<Pending>; N], token: u64, now:
     false
 }
 
-/// Encode one component-call request envelope (`{1: component, 2: method, 3: token, 5: params}`)
-/// into `buf`, verifying that `params` contains exactly one valid Part 1 wire item.
+/// Encode one request envelope (`{1: component, 2: method, 3: token, 5: params}`) into `buf`,
+/// rejecting malformed or multi-item `params` before emitting.
 pub fn envelope<'a>(
     buf: &'a mut [u8],
     component: i32,
@@ -186,7 +193,8 @@ fn validate_one_item(data: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-/// Extract integer-keyed Part 1 `TAGGED`/`MAP` entries (`1..N`) from `data` as raw encoded slices.
+/// Extract integer-keyed Part 1 `TAGGED`/`MAP` entries (`1..N`) from `data` as borrowed slices
+/// without allocating or copying values. Repeated keys use last-value-wins.
 pub fn fields<const N: usize>(data: &[u8]) -> Result<[Option<&[u8]>; N], i32> {
     let mut dec = WireDecoder::new(data);
     let is_tagged = match dec.next().map_err(|_| ERR_ARG)? {
@@ -194,7 +202,6 @@ pub fn fields<const N: usize>(data: &[u8]) -> Result<[Option<&[u8]>; N], i32> {
         Token::BeginMap => false,
         _ => return Err(ERR_ARG),
     };
-    let mut prev_tag = 0u64;
     let mut result = [None; N];
     loop {
         match dec.peek_byte() {
@@ -206,14 +213,11 @@ pub fn fields<const N: usize>(data: &[u8]) -> Result<[Option<&[u8]>; N], i32> {
             Some(_) => {}
         }
         let k = dec.u64().map_err(|_| ERR_ARG)?;
-        if is_tagged {
-            if k == 0 || k > crate::MAX_TAG as u64 || k <= prev_tag {
-                return Err(ERR_ARG);
-            }
-            prev_tag = k;
+        if is_tagged && (k == 0 || k > fval::MAX_TAG as u64) {
+            return Err(ERR_ARG);
         }
         let k = usize::try_from(k).map_err(|_| ERR_ARG)?;
-        if k == 0 || k >= N || result[k].is_some() {
+        if k == 0 || k >= N {
             return Err(ERR_ARG);
         }
         let start = dec.position();
@@ -228,6 +232,9 @@ pub fn fields<const N: usize>(data: &[u8]) -> Result<[Option<&[u8]>; N], i32> {
 
 /// Validate a correlated response `input` against `pending` for token `id` at `now` and encode a
 /// canonical response envelope (`{1: component, 2: method, 3: id, 6|7: result_or_err}`) into `out`.
+///
+/// Re-encodes into caller-owned `out` rather than mutating `input` in place so callers can verify
+/// canonical ascending tag order and strip unexpected keys before forwarding to untrusted listeners.
 pub fn prepare<'a, const N: usize>(
     pending: &[Option<Pending>; N],
     id: u64,
@@ -363,7 +370,6 @@ mod tests {
                 Err(ERR_ARG)
             );
         }
-        // Slot must remain free after rejecting invalid params.
         calls.invoke(0, 10, 1, 2, EMPTY, |_, _| 0).unwrap();
     }
 
@@ -383,7 +389,7 @@ mod tests {
             reply(id, 13, 3, 6, &[0x01]),
             reply(id, 12, 4, 6, &[0x01]),
             reply(id + 1, 12, 3, 6, &[0x01]),
-            reply(id, 12, 3, 7, &[0x81, b'e']), // error must be i32
+            reply(id, 12, 3, 7, &[0x81, b'e']),
         ] {
             assert_eq!(
                 calls.forward(id, 1, &bad, &mut out, |_| Ok(()), |_| panic!()),
@@ -439,8 +445,11 @@ mod tests {
                 0
             })
             .unwrap();
-        // -42 in Part 1: NEGINT inline = 0x40 | 41 = 0x69
-        let error = reply(id, 12, 3, 7, &[0x69]);
+        let mut err_val = [0u8; 8];
+        let mut ew = Writer::new(&mut err_val);
+        ew.int(-42);
+        let err_bytes = ew.finish().unwrap();
+        let error = reply(id, 12, 3, 7, err_bytes);
         assert_eq!(
             calls.forward(
                 id,
@@ -448,7 +457,7 @@ mod tests {
                 &error,
                 &mut out,
                 |body| {
-                    assert_eq!(body, [0x69]);
+                    assert_eq!(body, err_bytes);
                     Ok(())
                 },
                 |event| {

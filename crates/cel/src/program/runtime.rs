@@ -120,6 +120,7 @@ pub struct Runner {
     lists: Vec<State>,
     limits: ProgramLimits,
     fuel: u32,
+    work_budget: u32,
     cursor: usize,
     next_token: u64,
     now: u64,
@@ -173,12 +174,12 @@ fn args(p: &[u8]) -> Result<(u64, Vec<Vec<u8>>), Code> {
     }
     Ok((id, a))
 }
-fn pure(id: u64, values: &[StackVal], lim: &ProgramLimits) -> Value {
+fn pure(id: u64, values: &[StackVal], lim: &ProgramLimits, work: &mut u32) -> Value {
     let a = values[0].as_val()?;
     let mut storage = vec![0; lim.max_value_bytes];
     let mut arena = crate::arena::Arena::new(&mut storage);
     let b = values.get(1).map(|v| v.as_val()).transpose()?;
-    let result = crate::apply(id, a, b, &mut arena)?;
+    let result = crate::apply(id, a, b, &mut arena, work)?;
     let is_raw_bytes = matches!(result, crate::Val::Bytes(_));
     let bytes = encoded(lim.max_value_bytes, |w| crate::write_val(w, result))?;
     Ok(StackVal {
@@ -186,8 +187,8 @@ fn pure(id: u64, values: &[StackVal], lim: &ProgramLimits) -> Value {
         is_raw_bytes,
     })
 }
-fn select(field: &[u8], val: &StackVal, lim: &ProgramLimits) -> Value {
-    let result = crate::select_value(val.as_val()?, crate::one(field)?)?;
+fn select(field: &[u8], val: &StackVal, lim: &ProgramLimits, work: &mut u32) -> Value {
+    let result = crate::select_value(val.as_val()?, crate::one(field)?, work)?;
     let is_raw_bytes = matches!(result, crate::Val::Bytes(_));
     let bytes = encoded(lim.max_value_bytes, |w| crate::write_val(w, result))?;
     Ok(StackVal {
@@ -268,6 +269,7 @@ impl Runner {
             lists,
             limits,
             fuel: limits.max_nodes,
+            work_budget: limits.max_nodes.saturating_mul(64),
             cursor: 0,
             next_token: 1,
             now: 0,
@@ -657,13 +659,14 @@ impl Runner {
                     }
                     Task::Select(field) => {
                         let v = s.values.pop().ok_or(Code::Malformed)?;
-                        s.values
-                            .push(v.and_then(|v| select(&field, &v, &self.limits)));
+                        s.values.push(
+                            v.and_then(|v| select(&field, &v, &self.limits, &mut self.work_budget)),
+                        );
                     }
                     Task::PresenceSelect(field) => {
                         let v = s.values.pop().ok_or(Code::Malformed)?;
                         s.values.push(match v {
-                            Ok(v) => presence(select(&field, &v, &self.limits)),
+                            Ok(v) => presence(select(&field, &v, &self.limits, &mut self.work_budget)),
                             Err(e) => Err(e),
                         });
                     }
@@ -742,12 +745,18 @@ impl Runner {
                                             params: values.remove(2).bytes,
                                         });
                                     }
-                                    Build::Operator(id) => {
-                                        s.values.push(pure(id, &values, &self.limits))
-                                    }
-                                    Build::PresenceIndex => {
-                                        s.values.push(presence(pure(18, &values, &self.limits)))
-                                    }
+                                    Build::Operator(id) => s.values.push(pure(
+                                        id,
+                                        &values,
+                                        &self.limits,
+                                        &mut self.work_budget,
+                                    )),
+                                    Build::PresenceIndex => s.values.push(presence(pure(
+                                        18,
+                                        &values,
+                                        &self.limits,
+                                        &mut self.work_budget,
+                                    ))),
                                     Build::List => {
                                         let list = encoded(self.limits.max_value_bytes, |w| {
                                             w.begin_list();

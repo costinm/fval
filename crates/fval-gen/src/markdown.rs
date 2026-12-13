@@ -369,6 +369,7 @@ fn render_field_type(f: &FieldDef) -> String {
         let key = match mk {
             MapKeyKind::String => "string",
             MapKeyKind::Int => "int",
+            MapKeyKind::Bool => "bool",
         };
         format!("map<{key}, {}>", f.field_type)
     } else if f.repeated && !f.field_type.ends_with("[]") {

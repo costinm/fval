@@ -1193,10 +1193,10 @@ fn map_rust_type(raw: &str) -> (String, bool, Option<MapKeyKind>, Option<u64>) {
         if let Some(inner) = strip_generic(s, map_name) {
             let parts = split_top_level(inner, ',');
             if parts.len() == 2 {
-                let mk = if parts[0].trim() == "String" || parts[0].trim() == "&str" {
-                    MapKeyKind::String
-                } else {
-                    MapKeyKind::Int
+                let mk = match parts[0].trim() {
+                    "String" | "&str" => MapKeyKind::String,
+                    "bool" => MapKeyKind::Bool,
+                    _ => MapKeyKind::Int,
                 };
                 let (vt, _, _, _) = map_rust_type(parts[1]);
                 return (vt, false, Some(mk), None);
