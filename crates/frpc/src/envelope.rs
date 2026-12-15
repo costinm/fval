@@ -1,13 +1,12 @@
 //! Borrowed, single-pass `fval` envelope codec shared across streams and packet transports.
 //!
 //! Each direction of a handler stream starts with one self-delimiting Part 1 (`fval::wire`)
-//! container (`TAGGED` `0xF4` for ascending numeric keys, or `MAP` `0xF3` for string/numeric
+//! container (`TAGGED` `0xF4` for ascending numeric keys, or `MAP` `0xF3` for numeric
 //! keys), followed directly by optional raw stream body bytes and `FIN`.
 //!
-//! Map keys and identifier values support both string names (`"component"`, `"method"`,
-//! `"id"`, `"fields"`, `"result"`, `"error"`, `"timeout"`, `"to"`, `"data"`, `"extensions"`)
-//! and compact integer tags (`1..=11`). Decoding borrows directly into the caller's slice
-//! with zero copies or allocations.
+//! Envelope map keys use compact integer tags (`1..=11`); identifier values (`component`,
+//! `method`, `to`) support string names, numeric tags, and raw binary identifiers. Decoding
+//! borrows directly into the caller's slice with zero copies or allocations.
 
 use fval::wire::{Decoder as WireDecoder, Encoder as WireEncoder, SliceSink, Token, op};
 use fval::{Error, MAX_TAG};
@@ -16,10 +15,6 @@ use crate::pool::{PacketSink, PoolError, PoolPacket};
 
 /// Largest envelope header accepted on a stream before a handler is selected.
 pub const MAX_ENVELOPE_BYTES: usize = 4096;
-
-/// Stack scratch cap for [`prepend_numeric_header`] so small numeric headers can be encoded
-/// forward and prepended into packet headroom without allocating.
-const MAX_PREPEND_HEADER_BYTES: usize = 256;
 
 /// Borrowed component, path, method, or destination identifier.
 ///
@@ -53,30 +48,30 @@ impl<'a> Name<'a> {
     }
 }
 
-/// Borrowed form of a request or response envelope.
+/// Borrowed form of a request or response envelope (numeric keys `1..=11`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Record<'a> {
-    /// Target component or service path (`key 1` or `"component"` / `"path"`).
+    /// Target component or service path (`key 1`).
     pub component: Option<Name<'a>>,
-    /// Method name or numeric ID (`key 2` or `"method"`).
+    /// Method name or numeric ID (`key 2`).
     pub method: Option<Name<'a>>,
-    /// Correlation identifier (`key 3` or `"id"`).
+    /// Correlation identifier (`key 3`).
     pub id: Option<u64>,
-    /// Borrowed positional parameter array (`key 4` or `"params"`).
+    /// Borrowed positional parameter array (`key 4`).
     pub params: Option<&'a [u8]>,
-    /// Borrowed structured fields map (`key 5` or `"fields"`).
+    /// Borrowed structured fields map (`key 5`).
     pub fields: Option<&'a [u8]>,
-    /// Borrowed successful result value (`key 6` or `"result"`).
+    /// Borrowed successful result value (`key 6`).
     pub result: Option<&'a [u8]>,
-    /// Borrowed error value (`key 7` or `"error"`).
+    /// Borrowed error value (`key 7`).
     pub error: Option<&'a [u8]>,
-    /// Request timeout in milliseconds (`key 8` or `"timeout"`).
+    /// Request timeout in milliseconds (`key 8`).
     pub timeout: Option<u64>,
-    /// Destination node or URI (`key 9` or `"to"`).
+    /// Destination node or URI (`key 9`).
     pub to: Option<Name<'a>>,
-    /// Opaque inline byte payload (`key 10` or `"data"`).
+    /// Opaque inline byte payload (`key 10`).
     pub data: Option<&'a [u8]>,
-    /// Unsigned bearer-local extensions (`key 11` or `"extensions"`).
+    /// Unsigned bearer-local extensions (`key 11`).
     pub extensions: Option<&'a [u8]>,
 }
 
@@ -120,37 +115,14 @@ fn read_name<'a>(dec: &mut WireDecoder<'a>) -> fval::Result<Name<'a>> {
 }
 
 fn read_key(dec: &mut WireDecoder<'_>, is_tagged: bool) -> fval::Result<u64> {
-    if is_tagged {
-        let k = dec.u64()?;
-        if k == 0 || k > MAX_TAG as u64 {
-            return Err(Error::TagOrder);
-        }
-        return Ok(k);
+    let k = match dec.next()? {
+        Token::Uint(k) => k,
+        _ => return Err(Error::TypeMismatch),
+    };
+    if is_tagged && (k == 0 || k > MAX_TAG as u64) {
+        return Err(Error::TagOrder);
     }
-    match dec.next()? {
-        Token::Uint(k) => Ok(k),
-        Token::Bytes(key_bytes) => {
-            if key_bytes.len() > MAX_ENVELOPE_BYTES {
-                return Err(Error::Bounds);
-            }
-            let mapped = match key_bytes {
-                b"component" | b"path" => 1,
-                b"method" => 2,
-                b"id" => 3,
-                b"params" => 4,
-                b"fields" => 5,
-                b"result" => 6,
-                b"error" => 7,
-                b"timeout" => 8,
-                b"to" => 9,
-                b"data" => 10,
-                b"extensions" => 11,
-                _ => 0,
-            };
-            Ok(mapped)
-        }
-        _ => Err(Error::TypeMismatch),
-    }
+    Ok(k)
 }
 
 fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> fval::Result<Record<'a>> {
@@ -221,146 +193,8 @@ fn parse_record_map<'a>(data: &'a [u8], pos: &mut usize) -> fval::Result<Record<
     Ok(record)
 }
 
-/// Borrowed form of a numeric-only device request or response envelope.
-///
-/// Separate from [`Record`] so embedded/XIP modules (`< 64 KiB` flash) can omit string-key
-/// lookup tables and UTF-8 validation branches completely.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DeviceRecord<'a> {
-    /// Numeric component ID (`key 1`).
-    pub component: Option<u64>,
-    /// Numeric method ID (`key 2`).
-    pub method: Option<u64>,
-    /// Correlation identifier (`key 3`).
-    pub id: Option<u64>,
-    /// Borrowed positional parameter array (`key 4`).
-    pub params: Option<&'a [u8]>,
-    /// Borrowed structured fields map (`key 5`).
-    pub fields: Option<&'a [u8]>,
-    /// Borrowed successful result value (`key 6`).
-    pub result: Option<&'a [u8]>,
-    /// Borrowed error value (`key 7`).
-    pub error: Option<&'a [u8]>,
-    /// Request timeout in milliseconds (`key 8`).
-    pub timeout: Option<u64>,
-    /// Numeric destination token (`key 9`).
-    pub to: Option<u64>,
-    /// Opaque inline byte payload (`key 10`).
-    pub data: Option<&'a [u8]>,
-    /// Unsigned bearer-local extensions (`key 11`).
-    pub extensions: Option<&'a [u8]>,
-}
-
-impl<'a> From<DeviceRecord<'a>> for Record<'a> {
-    fn from(d: DeviceRecord<'a>) -> Self {
-        Self {
-            component: d.component.map(Name::Tag),
-            method: d.method.map(Name::Tag),
-            id: d.id,
-            params: d.params,
-            fields: d.fields,
-            result: d.result,
-            error: d.error,
-            timeout: d.timeout,
-            to: d.to.map(Name::Tag),
-            data: d.data,
-            extensions: d.extensions,
-        }
-    }
-}
-
-/// Result of attempting to decode a numeric-only envelope prefix at the start of a stream buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DevicePrefixDecode<'a> {
-    /// Complete root numeric envelope decoded; `body_offset` marks the first raw body byte.
-    Complete {
-        /// Borrowed numeric envelope view.
-        record: DeviceRecord<'a>,
-        /// Byte offset immediately after the envelope header.
-        body_offset: usize,
-    },
-    /// Buffer contains a valid prefix so far; read more bytes from the stream.
-    Incomplete,
-    /// Input is not a valid numeric envelope or exceeds [`MAX_ENVELOPE_BYTES`].
-    Invalid,
-}
-
-fn parse_device_record_map<'a>(
-    data: &'a [u8],
-    pos: &mut usize,
-) -> fval::Result<DeviceRecord<'a>> {
-    let mut dec = WireDecoder::new(data);
-    dec.set_position(*pos);
-    let is_tagged = match dec.next()? {
-        Token::BeginTagged => true,
-        Token::BeginMap => false,
-        _ => return Err(Error::TypeMismatch),
-    };
-    let mut record = DeviceRecord::default();
-    loop {
-        match dec.peek_byte() {
-            None => return Err(Error::NeedMore),
-            Some(op::BREAK) => {
-                dec.consume_break();
-                break;
-            }
-            Some(op::EOM) => return Err(Error::Invalid),
-            Some(_) => {}
-        }
-        let key = dec.u64()?;
-        if is_tagged && (key == 0 || key > MAX_TAG as u64) {
-            return Err(Error::TagOrder);
-        }
-        match key {
-            1 => record.component = Some(dec.u64()?),
-            2 => record.method = Some(dec.u64()?),
-            3 => record.id = Some(dec.u64()?),
-            4 => {
-                let start = dec.position();
-                dec.skip()?;
-                record.params = Some(&data[start..dec.position()]);
-            }
-            5 => {
-                let start = dec.position();
-                dec.skip()?;
-                record.fields = Some(&data[start..dec.position()]);
-            }
-            6 => {
-                let start = dec.position();
-                dec.skip()?;
-                record.result = Some(&data[start..dec.position()]);
-            }
-            7 => {
-                let start = dec.position();
-                dec.skip()?;
-                record.error = Some(&data[start..dec.position()]);
-            }
-            8 => record.timeout = Some(dec.u64()?),
-            9 => record.to = Some(dec.u64()?),
-            10 => {
-                let bytes = dec.bytes()?;
-                if bytes.len() > MAX_ENVELOPE_BYTES {
-                    return Err(Error::Bounds);
-                }
-                record.data = Some(bytes);
-            }
-            11 => {
-                let start = dec.position();
-                dec.skip()?;
-                record.extensions = Some(&data[start..dec.position()]);
-            }
-            _ => dec.skip()?,
-        }
-        if dec.position() > MAX_ENVELOPE_BYTES {
-            return Err(Error::Bounds);
-        }
-    }
-    *pos = dec.position();
-    Ok(record)
-}
-
 /// Narrowed numeric-only device request envelope (`{1: component, 2: method, 3: id, 5: fields}`)
-/// rejecting response/error keys (`6`, `7`) at parse time.
+/// rejecting response/error (`6`, `7`) and unsupported forwarding/payload (`4`, `9`, `10`) keys at parse time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceEnvelope<'a> {
     /// Positive component ID (`1..=i32::MAX`).
@@ -453,8 +287,9 @@ pub fn decode_device_request_prefix(data: &[u8], max_bytes: usize) -> DevicePref
                     dec.skip()?;
                     fields = &data[start..dec.position()];
                 }
-                6 | 7 => {
-                    // Response/error envelopes are not request envelopes.
+                4 | 6 | 7 | 9 | 10 => {
+                    // Reject response/error keys and unsupported request keys (`params`, `to`,
+                    // `data`) rather than dropping them silently.
                     return Err(Error::TypeMismatch);
                 }
                 _ => {
@@ -486,36 +321,11 @@ pub fn decode_device_request_prefix(data: &[u8], max_bytes: usize) -> DevicePref
     }
 }
 
-/// Numeric-only equivalent of [`decode_envelope_prefix`] with zero string-key branches.
-pub fn decode_device_envelope_prefix(buf: &[u8]) -> DevicePrefixDecode<'_> {
+/// Inspect only the optional forwarding destination (`key 9`) of a standalone envelope.
+pub fn destination(packet: &[u8]) -> Result<Option<Name<'_>>, ()> {
     let mut pos = 0;
-    match parse_device_record_map(buf, &mut pos) {
-        Ok(record) if pos <= MAX_ENVELOPE_BYTES => DevicePrefixDecode::Complete {
-            record,
-            body_offset: pos,
-        },
-        Ok(_) => DevicePrefixDecode::Invalid,
-        Err(Error::NeedMore) if buf.len() < MAX_ENVELOPE_BYTES => DevicePrefixDecode::Incomplete,
-        Err(_) => DevicePrefixDecode::Invalid,
-    }
-}
-
-/// Decode a numeric request envelope (`method.is_some()`) at the start of `packet`,
-/// returning `(record, body_offset)`.
-pub fn decode_device_prefix(packet: &[u8]) -> Option<(DeviceRecord<'_>, usize)> {
-    match decode_device_envelope_prefix(packet) {
-        DevicePrefixDecode::Complete {
-            record,
-            body_offset,
-        } if record.method.is_some() => Some((record, body_offset)),
-        _ => None,
-    }
-}
-
-/// Decode a standalone numeric request packet with no trailing stream body (`body_offset == packet.len()`).
-pub fn decode_device(packet: &[u8]) -> Option<DeviceRecord<'_>> {
-    let (record, consumed) = decode_device_prefix(packet)?;
-    (consumed == packet.len()).then_some(record)
+    let rec = parse_record_map(packet, &mut pos).map_err(|_| ())?;
+    (pos == packet.len()).then_some(rec.to).ok_or(())
 }
 
 /// Decode one self-delimiting envelope at the start of `buf` in a single pass,
@@ -562,13 +372,6 @@ pub fn decode_any(packet: &[u8]) -> Option<Record<'_>> {
     }
 }
 
-/// Inspect only the optional forwarding destination (`key 9` or `"to"`) of a standalone envelope.
-pub fn destination(packet: &[u8]) -> Result<Option<Name<'_>>, ()> {
-    let mut pos = 0;
-    let rec = parse_record_map(packet, &mut pos).map_err(|_| ())?;
-    (pos == packet.len()).then_some(rec.to).ok_or(())
-}
-
 /// Encode a correlated numeric response (`{1: component, 2: method, 3: id, 6: result}`)
 /// into caller slice `out`, where `result` is already one valid Part 1 wire item.
 pub fn encode_numeric_response(
@@ -602,48 +405,6 @@ fn write_numeric_response_body<S: fval::wire::Sink>(
     e.end()
 }
 
-/// Encode a raw byte/text payload as a correlated Part 1 `BYTES` result directly into `out`
-/// with zero heap allocation.
-pub fn encode_numeric_bytes_response(
-    component: u64,
-    method: u64,
-    id: u64,
-    payload: &[u8],
-    out: &mut [u8],
-) -> Option<usize> {
-    let mut e = WireEncoder::new(SliceSink::new(out));
-    e.begin_tagged().ok()?;
-    e.u64(1).ok()?;
-    e.u64(component).ok()?;
-    e.u64(2).ok()?;
-    e.u64(method).ok()?;
-    e.u64(3).ok()?;
-    e.u64(id).ok()?;
-    e.u64(6).ok()?;
-    e.bytes(payload).ok()?;
-    e.end().ok()?;
-    Some(e.len())
-}
-
-/// Encode a numeric request envelope with no parameters or fields into `out`.
-pub fn encode_numeric_empty_request(
-    component: u64,
-    method: u64,
-    id: u64,
-    out: &mut [u8],
-) -> Option<usize> {
-    let mut e = WireEncoder::new(SliceSink::new(out));
-    e.begin_tagged().ok()?;
-    e.u64(1).ok()?;
-    e.u64(component).ok()?;
-    e.u64(2).ok()?;
-    e.u64(method).ok()?;
-    e.u64(3).ok()?;
-    e.u64(id).ok()?;
-    e.end().ok()?;
-    Some(e.len())
-}
-
 /// Encode a correlated failure response (`{1: component, 2: method, 3: id, 7: error_text}`) into `out`.
 pub fn encode_numeric_error(
     component: u64,
@@ -666,6 +427,28 @@ pub fn encode_numeric_error(
     Some(e.len())
 }
 
+/// Encode a correlated failure response (`{1: component, 2: method, 3: id, 7: code}`) into `out`.
+pub fn encode_numeric_error_code(
+    component: u64,
+    method: u64,
+    id: u64,
+    code: i32,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut e = WireEncoder::new(SliceSink::new(out));
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(component).ok()?;
+    e.u64(2).ok()?;
+    e.u64(method).ok()?;
+    e.u64(3).ok()?;
+    e.u64(id).ok()?;
+    e.u64(7).ok()?;
+    e.i64(i64::from(code)).ok()?;
+    e.end().ok()?;
+    Some(e.len())
+}
+
 /// Encode a correlated numeric response directly into `pkt`'s tailroom without heap allocation.
 pub fn encode_numeric_response_into<P: PoolPacket>(
     pkt: &mut P,
@@ -681,37 +464,23 @@ pub fn encode_numeric_response_into<P: PoolPacket>(
     e.into_inner().finish()
 }
 
-/// Prepend a numeric request header `{1: component, 2: method, 3: id[, 5: fields]}` into
-/// `pkt`'s headroom immediately before an existing body payload.
-///
-/// Uses a bounded stack scratch buffer (`256` bytes) because `fval::wire` encodes forward
-/// while packet headroom prepends backward, keeping the larger packet body zero-copy in place.
-pub fn prepend_numeric_header<P: PoolPacket>(
-    pkt: &mut P,
+/// Encode a numeric request envelope with no parameters or fields into `out`.
+pub fn encode_numeric_empty_request(
     component: u64,
     method: u64,
     id: u64,
-    fields: Option<&[u8]>,
-) -> Result<usize, PoolError> {
-    let mut scratch = [0u8; MAX_PREPEND_HEADER_BYTES];
-    let hdr_len = {
-        let mut e = WireEncoder::new(SliceSink::new(&mut scratch));
-        e.begin_tagged().map_err(|_| PoolError::InvalidRange)?;
-        e.u64(1).map_err(|_| PoolError::InvalidRange)?;
-        e.u64(component).map_err(|_| PoolError::InvalidRange)?;
-        e.u64(2).map_err(|_| PoolError::InvalidRange)?;
-        e.u64(method).map_err(|_| PoolError::InvalidRange)?;
-        e.u64(3).map_err(|_| PoolError::InvalidRange)?;
-        e.u64(id).map_err(|_| PoolError::InvalidRange)?;
-        if let Some(f) = fields {
-            e.u64(5).map_err(|_| PoolError::InvalidRange)?;
-            e.encoded_value(f).map_err(|_| PoolError::InvalidRange)?;
-        }
-        e.end().map_err(|_| PoolError::InvalidRange)?;
-        e.len()
-    };
-    pkt.prepend(&scratch[..hdr_len])?;
-    Ok(hdr_len)
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut e = WireEncoder::new(SliceSink::new(out));
+    e.begin_tagged().ok()?;
+    e.u64(1).ok()?;
+    e.u64(component).ok()?;
+    e.u64(2).ok()?;
+    e.u64(method).ok()?;
+    e.u64(3).ok()?;
+    e.u64(id).ok()?;
+    e.end().ok()?;
+    Some(e.len())
 }
 
 /// Encode a stream error response header with optional correlation `id`.
@@ -787,17 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn string_keys_and_string_identifiers_decode_in_single_pass() {
+    fn numeric_keys_and_string_identifiers_decode_and_string_keys_are_rejected() {
         let mut buf = [0u8; 128];
         let mut e = Encoder::from_slice(&mut buf);
         e.begin_map().unwrap();
-        e.bytes(b"component").unwrap();
+        e.u64(1).unwrap();
         e.bytes(b"probe").unwrap();
-        e.bytes(b"method").unwrap();
+        e.u64(2).unwrap();
         e.bytes(b"handler").unwrap();
-        e.bytes(b"id").unwrap();
+        e.u64(3).unwrap();
         e.u64(99).unwrap();
-        e.bytes(b"fields").unwrap();
+        e.u64(5).unwrap();
         e.begin_tagged().unwrap();
         e.u64(1).unwrap();
         e.u64(512).unwrap();
@@ -814,6 +583,28 @@ mod tests {
         assert_eq!(record.method.unwrap().as_str(), Some("handler"));
         assert_eq!(record.id, Some(99));
         assert_eq!(&wire[offset..], b"payload-bytes");
+
+        // String envelope keys are rejected completely.
+        for bad_key in [
+            &b"component"[..],
+            &b"path"[..],
+            &b"method"[..],
+            &b"id"[..],
+            &b"fields"[..],
+        ] {
+            let mut sbuf = [0u8; 64];
+            let mut se = Encoder::from_slice(&mut sbuf);
+            se.begin_map().unwrap();
+            se.bytes(bad_key).unwrap();
+            se.u64(1).unwrap();
+            se.end().unwrap();
+            let slen = se.len();
+            assert_eq!(
+                decode_envelope_prefix(&sbuf[..slen]),
+                PrefixDecode::Invalid,
+                "string key {bad_key:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -828,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn envelope_last_wins_on_duplicate_and_aliased_routing_keys() {
+    fn envelope_last_wins_on_duplicate_numeric_keys_and_rejects_mixed_aliases() {
         let mut buf = [0u8; 128];
         let mut enc_dup = Encoder::from_slice(&mut buf);
         enc_dup.begin_map().unwrap();
@@ -855,16 +646,15 @@ mod tests {
             enc_alias.bytes(b"a").unwrap();
             enc_alias.u64(1).unwrap();
             enc_alias.bytes(b"b").unwrap();
-            enc_alias.bytes(b"method").unwrap();
+            enc_alias.u64(2).unwrap();
             enc_alias.bytes(b"ping").unwrap();
             enc_alias.end().unwrap();
             let alen = enc_alias.len();
-            let rec = match decode_envelope_prefix(&abuf[..alen]) {
-                PrefixDecode::Complete { record, .. } => record,
-                other => panic!("expected complete, got {other:?}"),
-            };
-            assert_eq!(rec.component, Some(Name::Text(b"b")));
-            assert_eq!(rec.method, Some(Name::Text(b"ping")));
+            assert_eq!(
+                decode_envelope_prefix(&abuf[..alen]),
+                PrefixDecode::Invalid,
+                "mixed alias {alias:?} must be rejected"
+            );
         }
 
         // Unsorted + duplicate tags in TAGGED also use last-wins in Normal mode.
@@ -902,13 +692,6 @@ mod tests {
             }
             other => panic!("expected complete, got {other:?}"),
         }
-        match decode_device_envelope_prefix(dev_wire) {
-            DevicePrefixDecode::Complete { record, .. } => {
-                assert_eq!(record.component, Some(30));
-                assert_eq!(record.method, Some(20));
-            }
-            other => panic!("expected complete, got {other:?}"),
-        }
     }
 
     #[test]
@@ -937,58 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn device_numeric_envelope_decodes_numbers_and_rejects_string_keys() {
-        let mut header = [0u8; 64];
-        let mut e = Encoder::from_slice(&mut header);
-        e.begin_tagged().unwrap();
-        e.u64(1).unwrap();
-        e.u64(8).unwrap();
-        e.u64(2).unwrap();
-        e.u64(2).unwrap();
-        e.u64(3).unwrap();
-        e.u64(42).unwrap();
-        e.u64(5).unwrap();
-        e.begin_tagged().unwrap();
-        e.u64(1).unwrap();
-        e.u64(1024).unwrap();
-        e.end().unwrap();
-        e.end().unwrap();
-        let header_len = e.len();
-
-        let mut wire = header[..header_len].to_vec();
-        wire.extend_from_slice(b"body");
-
-        for prefix_len in 0..header_len {
-            assert_eq!(
-                decode_device_envelope_prefix(&wire[..prefix_len]),
-                DevicePrefixDecode::Incomplete
-            );
-        }
-
-        let (dev_rec, offset) = decode_device_prefix(&wire).unwrap();
-        assert_eq!(offset, header_len);
-        assert_eq!(dev_rec.component, Some(8));
-        assert_eq!(dev_rec.method, Some(2));
-        assert_eq!(dev_rec.id, Some(42));
-        assert_eq!(&wire[offset..], b"body");
-
-        let mut str_buf = [0u8; 64];
-        let mut se = Encoder::from_slice(&mut str_buf);
-        se.begin_map().unwrap();
-        se.bytes(b"component").unwrap();
-        se.u64(8).unwrap();
-        se.bytes(b"method").unwrap();
-        se.u64(2).unwrap();
-        se.end().unwrap();
-        let str_len = se.len();
-        assert_eq!(
-            decode_device_envelope_prefix(&str_buf[..str_len]),
-            DevicePrefixDecode::Invalid
-        );
-    }
-
-    #[test]
-    fn decode_device_request_prefix_single_pass_and_partial_stream() {
+    fn decode_device_request_prefix_single_pass_and_rejects_unsupported_keys() {
         let mut buf = [0u8; 48];
         let mut w = Writer::new(&mut buf);
         w.begin_tagged()
@@ -1029,27 +761,57 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        // `decode_device_request_prefix` rejects unsupported keys 4, 6, 7, 9, 10 and accepts 8.
+        for unsupported_key in [4u64, 6, 7, 9, 10] {
+            let mut ubuf = [0u8; 64];
+            let mut uw = Encoder::from_slice(&mut ubuf);
+            uw.begin_tagged().unwrap();
+            uw.u64(1).unwrap();
+            uw.u64(1).unwrap();
+            uw.u64(2).unwrap();
+            uw.u64(2).unwrap();
+            uw.u64(unsupported_key).unwrap();
+            uw.bytes(b"v").unwrap();
+            uw.end().unwrap();
+            let ulen = uw.len();
+            assert_eq!(
+                decode_device_request_prefix(&ubuf[..ulen], 256),
+                DevicePrefix::Invalid,
+                "key {unsupported_key} must be rejected"
+            );
+        }
+        let mut tbuf = [0u8; 64];
+        let mut tw = Encoder::from_slice(&mut tbuf);
+        tw.begin_tagged().unwrap();
+        tw.u64(1).unwrap();
+        tw.u64(1).unwrap();
+        tw.u64(2).unwrap();
+        tw.u64(2).unwrap();
+        tw.u64(8).unwrap();
+        tw.u64(500).unwrap();
+        tw.end().unwrap();
+        let tlen = tw.len();
+        assert!(matches!(
+            decode_device_request_prefix(&tbuf[..tlen], 256),
+            DevicePrefix::Complete { .. }
+        ));
     }
 
     #[test]
     fn pool_packet_envelope_helpers_frame_zero_copy() {
         let pool = StaticPool::<2>::new();
-        let mut req = (&pool).alloc().unwrap();
-        req.tail_mut().unwrap()[..4].copy_from_slice(b"BODY");
-        req.commit_tail(4).unwrap();
-        let hdr_len = prepend_numeric_header(&mut req, 8, 2, 77, None).unwrap();
-        let (rec, body_off) = decode_prefix(req.bytes()).unwrap();
-        assert_eq!(body_off, hdr_len);
-        assert_eq!(rec.component, Some(Name::Tag(8)));
-        assert_eq!(rec.method, Some(Name::Tag(2)));
-        assert_eq!(rec.id, Some(77));
-        assert_eq!(&req.bytes()[body_off..], b"BODY");
-
         let mut resp = (&pool).alloc().unwrap();
         let used = encode_numeric_response_into(&mut resp, 8, 2, 77, &[0xf4, 0xff]).unwrap();
         assert_eq!(resp.len(), used);
         let r = decode_any(resp.bytes()).unwrap();
         assert_eq!(r.id, Some(77));
         assert_eq!(r.result, Some(&[0xf4, 0xff][..]));
+
+        let mut ebuf = [0u8; 64];
+        let elen = encode_numeric_error_code(8, 2, 77, -1, &mut ebuf).unwrap();
+        let er = decode_any(&ebuf[..elen]).unwrap();
+        assert_eq!(er.id, Some(77));
+        assert!(er.error.is_some());
     }
 }

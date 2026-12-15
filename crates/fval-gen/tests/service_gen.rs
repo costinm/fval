@@ -138,9 +138,15 @@ fn proto_service_rust_and_c_full_and_gpu_modes() {
     assert!(!full_rs.contains("std::"));
 
     // Check field slot order in Vtable matches ascending IDs: ping (1), start (2), get_list (5).
-    let ping_pos = full_rs.find("pub ping: Option<unsafe extern \"C\"").unwrap();
-    let start_pos = full_rs.find("pub start: Option<unsafe extern \"C\"").unwrap();
-    let list_pos = full_rs.find("pub get_list: Option<unsafe extern \"C\"").unwrap();
+    let ping_pos = full_rs
+        .find("pub ping: core::option::Option<unsafe extern \"C\"")
+        .unwrap();
+    let start_pos = full_rs
+        .find("pub start: core::option::Option<unsafe extern \"C\"")
+        .unwrap();
+    let list_pos = full_rs
+        .find("pub get_list: core::option::Option<unsafe extern \"C\"")
+        .unwrap();
     assert!(ping_pos < start_pos && start_pos < list_pos);
 
     // GPU --no-vtable mode: no function pointers, no Vtable, no Client.
@@ -599,7 +605,7 @@ fn inline_shapes_auto_ids_and_validation_errors() {
     assert!(rs.contains("pub const CTL_M_RESET: u32 = 1;"));
     assert!(rs.contains("pub const CTL_M_SET_GAIN: u32 = 2;"));
     assert!(rs.contains("pub struct CtlSetGainRequest"));
-    assert!(rs.contains("fn reset(&mut self) -> Result<(), i32>;"));
+    assert!(rs.contains("fn reset(&mut self) -> core::result::Result<(), i32>;"));
 
     // Reject method_id = 0
     doc.methods[0].index = Some(0);

@@ -138,6 +138,7 @@ const HASH_MAX_PSL: usize = 63;
 const HASH_MAX_SEED_ATTEMPTS: u32 = 16;
 
 const MAX_REL_WORDS: usize = 0x3FFF; // 14-bit: 16383 words = 65532 B
+const MAX_WIDE_REL_WORDS: usize = 0x00FF_FFFF; // 24-bit: 16,777,215 words = 64 MiB
 const MAX_SLICE_LEN: usize = 0xFFFC; // 65532 B
 const MAX_DIR_COUNT: usize = 0x0FFF; // 12-bit: 4095
 
@@ -890,7 +891,7 @@ impl<'a> Flat<'a> {
                     depth += 1;
                 }
             } else if (slot >> 24) == (0xD0 | ext::WIDE) {
-                let (wk, _, _) = val.wide_desc()?;
+                let (wk, _, _, _) = val.wide_desc()?;
                 match wk {
                     wide_kind::LIST | wide_kind::SET | wide_kind::MAP | wide_kind::TAGGED => {
                         let ck = wk - 1;
@@ -1005,7 +1006,7 @@ impl<'a> Flat<'a> {
                     let (d, c) = val.dir_bounds(ck)?;
                     Some((ck, d, c))
                 } else if (slot >> 24) == (0xD0 | ext::WIDE) {
-                    let (wk, _, _) = val.wide_desc()?;
+                    let (wk, _, _, _) = val.wide_desc()?;
                     if matches!(
                         wk,
                         wide_kind::LIST | wide_kind::SET | wide_kind::MAP | wide_kind::TAGGED
@@ -1133,7 +1134,7 @@ impl<'a> Flat<'a> {
                 Ok(())
             }
             ext::WIDE => {
-                let (wk, _, len_or_cnt) = val.wide_desc()?;
+                let (wk, _, _, len_or_cnt) = val.wide_desc()?;
                 match wk {
                     wide_kind::SLICE => {
                         let _ = val.as_bytes()?;
@@ -1275,8 +1276,9 @@ impl<'a> Val<'a> {
         self.flat.sorted
     }
 
+    /// Length in bytes of the backing Part 2 `Flat` buffer.
     #[inline]
-    pub(crate) fn flat_data_len(&self) -> usize {
+    pub fn flat_data_len(&self) -> usize {
         self.flat.data_bytes().len()
     }
 
@@ -1321,7 +1323,7 @@ impl<'a> Val<'a> {
             ext::NONE => Ok(Kind::None),
             ext::FALSE | ext::TRUE => Ok(Kind::Bool),
             ext::WIDE => {
-                let (wk, _, len_or_cnt) = self.wide_desc()?;
+                let (wk, _, _, len_or_cnt) = self.wide_desc()?;
                 match wk {
                     wide_kind::SLICE => Ok(Kind::Bytes),
                     wide_kind::LIST => Ok(Kind::List),
@@ -1377,12 +1379,12 @@ impl<'a> Val<'a> {
         self.flat.bytes.get(start..end).ok_or(Error::Bounds)
     }
 
-    fn wide_desc(&self) -> Result<(u32, usize, u32)> {
+    fn wide_desc(&self) -> Result<(u32, usize, usize, u32)> {
         let s = self.slot()?;
         if (s >> 24) != (0xD0 | ext::WIDE) {
             return Err(Error::TypeMismatch);
         }
-        let rel = (s & 0x3FFF) as usize;
+        let rel = (s & 0x00FF_FFFF) as usize;
         if rel == 0 || rel > self.base_word {
             return Err(Error::Bounds);
         }
@@ -1408,7 +1410,7 @@ impl<'a> Val<'a> {
             }
             desc_word - target_rel
         };
-        Ok((wk, target_word, len_or_cnt))
+        Ok((wk, desc_word, target_word, len_or_cnt))
     }
 
     fn dir_bounds(&self, expected_ck: u32) -> Result<(usize, usize)> {
@@ -1462,12 +1464,11 @@ impl<'a> Val<'a> {
             return Ok((dir_word, count));
         }
         if (s >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, dir_word, cnt) = self.wide_desc()?;
+            let (wk, desc_word, dir_word, cnt) = self.wide_desc()?;
             if wk != expected_ck + 1 {
                 return Err(Error::TypeMismatch);
             }
             let count = cnt as usize;
-            let desc_word = self.base_word - ((s & 0x3FFF) as usize);
             let dir_words = if expected_ck == ckind::MAP || expected_ck == ckind::TAGGED {
                 count.checked_mul(2).ok_or(Error::Bounds)?
             } else {
@@ -1489,11 +1490,10 @@ impl<'a> Val<'a> {
             return self.backward_slice(self.base_word, rel, blen);
         }
         if (s >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, target_word, blen) = self.wide_desc()?;
+            let (wk, desc_word, target_word, blen) = self.wide_desc()?;
             if wk != expected_wide {
                 return Err(Error::TypeMismatch);
             }
-            let desc_word = self.base_word - ((s & 0x3FFF) as usize);
             return self.backward_slice(desc_word, desc_word - target_word, blen as usize);
         }
         Err(Error::TypeMismatch)
@@ -1563,11 +1563,10 @@ impl<'a> Val<'a> {
             return self.backward_slice(self.base_word, rel, len);
         }
         if (s >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, target_word, len) = self.wide_desc()?;
+            let (wk, desc_word, target_word, len) = self.wide_desc()?;
             if wk != wide_kind::SLICE {
                 return Err(Error::TypeMismatch);
             }
-            let desc_word = self.base_word - ((s & 0x3FFF) as usize);
             return self.backward_slice(desc_word, desc_word - target_word, len as usize);
         }
         Err(Error::TypeMismatch)
@@ -1619,11 +1618,10 @@ impl<'a> Val<'a> {
             }
             d
         } else if (s >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, target_word, _) = self.wide_desc()?;
+            let (wk, wide_word, target_word, _) = self.wide_desc()?;
             if wk != wide_kind::VEC {
                 return Err(Error::TypeMismatch);
             }
-            let wide_word = self.base_word - ((s & 0x3FFF) as usize);
             if target_word + 3 > wide_word {
                 return Err(Error::Bounds);
             }
@@ -3592,7 +3590,7 @@ pub fn sort_in_place(buf: &mut [u8]) -> Result<Flat<'_>> {
             } else if (slot >> 28) == 0xD {
                 match (slot >> 24) & 0xF {
                     ext::WIDE => {
-                        let (wk, _, _) = val.wide_desc()?;
+                        let (wk, _, _, _) = val.wide_desc()?;
                         match wk {
                             wide_kind::LIST => {
                                 let (d, c) = val.dir_bounds(ckind::LIST)?;
@@ -3942,6 +3940,7 @@ fn needs_wide(entry: StagedSlot, est_slot_word: usize) -> bool {
             count > MAX_DIR_COUNT
                 || (count > 0 && est_slot_word.saturating_sub(dir_word) > MAX_REL_WORDS)
         }
+        StagedSlot::ExtDesc { op: ext::WIDE, .. } => false,
         StagedSlot::ExtDesc { desc_word, .. } => {
             est_slot_word.saturating_sub(desc_word) > MAX_REL_WORDS
         }
@@ -4053,10 +4052,17 @@ fn encode_staged_slot(entry: StagedSlot, base_word: usize) -> Result<u32> {
             desc_word,
         } => {
             let rel = base_word.checked_sub(desc_word).ok_or(Error::Bounds)?;
-            if rel == 0 || rel > MAX_REL_WORDS {
-                return Err(Error::Bounds);
+            if op == ext::WIDE {
+                if rel == 0 || rel > MAX_WIDE_REL_WORDS {
+                    return Err(Error::Bounds);
+                }
+                Ok(0xD000_0000 | (ext::WIDE << 24) | (rel as u32))
+            } else {
+                if rel == 0 || rel > MAX_REL_WORDS {
+                    return Err(Error::Bounds);
+                }
+                Ok(0xD000_0000 | (op << 24) | ((sub_flags as u32) << 14) | (rel as u32))
             }
-            Ok(0xD000_0000 | (op << 24) | ((sub_flags as u32) << 14) | (rel as u32))
         }
     }
 }
@@ -4298,11 +4304,21 @@ fn sort_index_entries_in_place(buf: &mut [u8], base_word: usize, k: usize) {
 /// directories with `count >= opts.min_entries`, and rejects duplicate keys (`Error::DuplicateKey`).
 /// Returns the exact byte length written to `out` (`0` if no container reached `opts.min_entries`).
 pub fn build_index_into_slice(data: &[u8], out: &mut [u8], opts: IndexOptions) -> Result<usize> {
+    build_index_into_slice_with_limit(data, out, opts, DEFAULT_MAX_ITEMS)
+}
+
+/// Like [`build_index_into_slice`] with an explicit visited-node budget `max_items`.
+pub fn build_index_into_slice_with_limit(
+    data: &[u8],
+    out: &mut [u8],
+    opts: IndexOptions,
+    max_items: usize,
+) -> Result<usize> {
     let flat = Flat::from_bytes(data)?;
     if flat.has_index() {
         return Err(Error::Invalid);
     }
-    flat.validate_all()?;
+    flat.validate_with_limits(DEFAULT_MAX_DEPTH, max_items)?;
 
     let data_words_u32 = u32::try_from(flat.n_words).map_err(|_| Error::Bounds)?;
     let max_words = out.len() / 4;
@@ -4351,7 +4367,7 @@ pub fn build_index_into_slice(data: &[u8], out: &mut [u8], opts: IndexOptions) -
         };
 
         visited = visited.checked_add(1).ok_or(Error::ItemLimit)?;
-        if visited > DEFAULT_MAX_ITEMS {
+        if visited > max_items {
             return Err(Error::ItemLimit);
         }
 
@@ -4366,7 +4382,7 @@ pub fn build_index_into_slice(data: &[u8], out: &mut [u8], opts: IndexOptions) -
             let (d, c) = val.dir_bounds(ck)?;
             Some((ck, d, c))
         } else if (slot >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, _, _) = val.wide_desc()?;
+            let (wk, _, _, _) = val.wide_desc()?;
             if matches!(
                 wk,
                 wide_kind::LIST | wide_kind::SET | wide_kind::MAP | wide_kind::TAGGED
@@ -4459,7 +4475,8 @@ pub fn build_index_into_slice(data: &[u8], out: &mut [u8], opts: IndexOptions) -
     write_word_buf(out, trailer_word + 1, k as u32);
     write_word_buf(out, trailer_word + 2, ROOT_SLOT_AT_PREV | flags);
     let total_bytes = (trailer_word + 3) * 4;
-    Flat::from_bytes_with_index(data, &out[..total_bytes])?.validate_all()?;
+    Flat::from_bytes_with_index(data, &out[..total_bytes])?
+        .validate_with_limits(DEFAULT_MAX_DEPTH, max_items)?;
     Ok(total_bytes)
 }
 
@@ -4482,11 +4499,21 @@ pub fn append_index_in_slice(
 /// Returns an empty `Vec` if no container reached `opts.min_entries`.
 #[cfg(feature = "alloc")]
 pub fn build_index(data: &[u8], opts: IndexOptions) -> Result<Vec<u8>> {
+    build_index_with_limit(data, opts, DEFAULT_MAX_ITEMS)
+}
+
+/// Like [`build_index`] with an explicit visited-node budget `max_items`.
+#[cfg(feature = "alloc")]
+pub fn build_index_with_limit(
+    data: &[u8],
+    opts: IndexOptions,
+    max_items: usize,
+) -> Result<Vec<u8>> {
     let flat = Flat::from_bytes(data)?;
     if flat.has_index() {
         return Err(Error::Invalid);
     }
-    flat.validate_all()?;
+    flat.validate_with_limits(DEFAULT_MAX_DEPTH, max_items)?;
 
     #[derive(Clone, Copy)]
     struct SFrame {
@@ -4529,7 +4556,7 @@ pub fn build_index(data: &[u8], opts: IndexOptions) -> Result<Vec<u8>> {
             }
         };
         visited = visited.checked_add(1).ok_or(Error::ItemLimit)?;
-        if visited > DEFAULT_MAX_ITEMS {
+        if visited > max_items {
             return Err(Error::ItemLimit);
         }
         let val = Val {
@@ -4543,7 +4570,7 @@ pub fn build_index(data: &[u8], opts: IndexOptions) -> Result<Vec<u8>> {
             let (d, c) = val.dir_bounds(ck)?;
             Some((ck, d, c))
         } else if (slot >> 24) == (0xD0 | ext::WIDE) {
-            let (wk, _, _) = val.wide_desc()?;
+            let (wk, _, _, _) = val.wide_desc()?;
             if matches!(
                 wk,
                 wide_kind::LIST | wide_kind::SET | wide_kind::MAP | wide_kind::TAGGED
@@ -4593,7 +4620,7 @@ pub fn build_index(data: &[u8], opts: IndexOptions) -> Result<Vec<u8>> {
         .ok_or(Error::Bounds)?;
     let total_bytes = total_words.checked_mul(4).ok_or(Error::Bounds)?;
     let mut out = alloc::vec![0u8; total_bytes];
-    let written = build_index_into_slice(data, &mut out, opts)?;
+    let written = build_index_into_slice_with_limit(data, &mut out, opts, max_items)?;
     out.truncate(written);
     Ok(out)
 }
@@ -4602,12 +4629,22 @@ pub fn build_index(data: &[u8], opts: IndexOptions) -> Result<Vec<u8>> {
 /// and return a [`Flat`] view ready for O(1) lookups without sorting existing directories.
 #[cfg(feature = "alloc")]
 pub fn append_index(buf: &mut Vec<u8>, opts: IndexOptions) -> Result<Flat<'_>> {
+    append_index_with_limit(buf, opts, DEFAULT_MAX_ITEMS)
+}
+
+/// Like [`append_index`] with an explicit visited-node budget `max_items`.
+#[cfg(feature = "alloc")]
+pub fn append_index_with_limit(
+    buf: &mut Vec<u8>,
+    opts: IndexOptions,
+    max_items: usize,
+) -> Result<Flat<'_>> {
     let data_len = {
         let f = Flat::from_bytes(buf)?;
         f.data_bytes().len()
     };
     buf.truncate(data_len);
-    let idx = build_index(buf, opts)?;
+    let idx = build_index_with_limit(buf, opts, max_items)?;
     buf.extend_from_slice(&idx);
     Flat::from_bytes(buf)
 }

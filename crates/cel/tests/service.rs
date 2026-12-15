@@ -669,3 +669,70 @@ fn transport_timeout_shortens_runner_deadline() {
         .unwrap();
     assert!(failed);
 }
+
+#[cfg(feature = "translate")]
+#[test]
+fn seeded_service_and_legacy_calls_produce_distinct_tokens() {
+    let mut s1 = Service::with_seed(0x1111_2222_3333_4444);
+    let mut s2 = Service::with_seed(0x5555_6666_7777_8888);
+    s1.start(&program(vec![call(1, 2)]), ProgramLimits::default(), DEPTH)
+        .unwrap();
+    s2.start(&program(vec![call(1, 2)]), ProgramLimits::default(), DEPTH)
+        .unwrap();
+    let mut out = [0; 128];
+    let mut t1 = 0;
+    let mut t2 = 0;
+    s1.poll(
+        0,
+        |_, _, _, tok, _| {
+            t1 = tok;
+            0
+        },
+        &mut out,
+        TIMEOUT,
+        ROUTES,
+    )
+    .unwrap();
+    s2.poll(
+        0,
+        |_, _, _, tok, _| {
+            t2 = tok;
+            0
+        },
+        &mut out,
+        TIMEOUT,
+        ROUTES,
+    )
+    .unwrap();
+    assert_ne!(t1 & TOKEN_BIT, 0);
+    assert_ne!(t2 & TOKEN_BIT, 0);
+    assert_ne!(t1, t2);
+    assert_ne!(t1, TOKEN_BIT | 1);
+
+    let mut lc1 = LegacyCalls::<2>::with_seed(0x1111_2222_3333_4444);
+    let mut lc2 = LegacyCalls::<2>::with_seed(0x5555_6666_7777_8888);
+    let mut l1 = 0;
+    let mut l2 = 0;
+    lc1.invoke(0, 10, 1, 2, EMPTY, |tok, _| {
+        l1 = tok;
+        0
+    })
+    .unwrap();
+    lc2.invoke(0, 10, 1, 2, EMPTY, |tok, _| {
+        l2 = tok;
+        0
+    })
+    .unwrap();
+    assert!(l1 > 0 && (l1 & TOKEN_BIT) == 0);
+    assert!(l2 > 0 && (l2 & TOKEN_BIT) == 0);
+    assert_ne!(l1, l2);
+    lc1.reseed(0x9999_aaaa_bbbb_cccc);
+    let mut l3 = 0;
+    lc1.invoke(0, 10, 1, 2, EMPTY, |tok, _| {
+        l3 = tok;
+        0
+    })
+    .unwrap();
+    assert!(l3 > 0 && (l3 & TOKEN_BIT) == 0);
+    assert_ne!(l3, l1 + 1);
+}

@@ -187,7 +187,7 @@ Special 4-Byte Root Footer (u32 LE, always at `words[n_words - 1]` of the buffer
 
 ### 2.3 Extension Opcodes (`1101`, `ext_op = 0x0..0xF`)
 
-For data-referenced extensions (`0x4..0xA`), `bits 23..14` hold 10-bit `sub_flags` (or `byte_len` = `4`/`8` for spilled primitives) and `bits 13..0` hold 14-bit backward `rel_words` (`desc_word = base_word - rel_words`). Internal offsets inside descriptors are backward relative to `desc_word`, preserving subtree relocatability.
+For data-referenced extensions (`0x4`, `0x5`, `0x8`..`0xA`), `bits 23..14` hold 10-bit `sub_flags` (or `byte_len` = `4`/`8` for spilled primitives) and `bits 13..0` hold 14-bit backward `rel_words` (`desc_word = base_word - rel_words`). `WIDE` (`0x6`) has no `sub_flags` and uses all 24 bits (`bits 23..0`) for backward `rel_words` (`1..16,777,215` words = `64 MiB`, enabling `> 5.5M` `WIDE` slots per container). Internal offsets inside descriptors are 32-bit backward words relative to `desc_word`, preserving subtree relocatability.
 
 | `ext_op` | Name | Payload / Inline Struct at `base_word - rel_words` | Purpose |
 |---:|---|---|---|
@@ -197,7 +197,7 @@ For data-referenced extensions (`0x4..0xA`), `bits 23..14` hold 10-bit `sub_flag
 | `0x3` | **`INLINE_B3`** | `b0, b1, b2` in `bits 23..0` | Any 3-byte slice (`0` data bytes) |
 | `0x4` | **`EXT_REF`** | `ExtRef` (**12 B** = 3 words): `{ buf_id: u32, off: u32, len: u32 }` | External buffer / arena / flat C-ABI struct / flash-extent reference (`sub_flags`: `0`=raw bytes, `1`=aligned sub-flat, `2`=packed elements, `3`=schema-mapped flat C-ABI struct). **Round-trip exception:** `EXT_REF` is local-only, so converting Part 2 -> Part 1 fails with `Unsupported` unless resolved via an external buffer table |
 | `0x5` | **`VEC`** | `VecDesc` (**12 B** = 3 words): `{ data_rel_words: u32, count: u32, stride: u32 }` | Fixed-order packed array (`i32[]`, `f32[]`, flat fixed structs) -> O(1) element indexing with full `u32` `count`/`stride` parity with Part 1 `0xF5` `VEC` |
-| `0x6` | **`WIDE`** | `WideDesc` (**12 B** = 3 words): `{ kind_flags: u32, rel_words: u32, len_or_cnt: u32 }` | Backward distance `> 64 KiB` or containers with `> 4095` items/pairs |
+| `0x6` | **`WIDE`** | `WideDesc` (**12 B** = 3 words): `{ kind_flags: u32, rel_words: u32, len_or_cnt: u32 }` (`24-bit` slot `rel_words`, `bits 23..0`) | Backward distance `> 64 KiB`, slice `> 65532 B`, or containers with `> 4095` items/pairs |
 | `0x7` | *(reserved)* | — | Reserved extension slot |
 | `0x8` | **`NEG_SLICE`** | `bits 23..14` = `4`/`8`, `bits 13..0` = `rel_words` to `i32`/`i64` LE | Spilled negative ints (`-2^63..-2^29 - 1`), 4/8-byte aligned |
 | `0x9` | **`UINT_SLICE`** | `bits 23..14` = `4`/`8`, `bits 13..0` = `rel_words` to `u32`/`u64` LE | Spilled unsigned ints (`2^31..2^64 - 1`), 4/8-byte aligned |

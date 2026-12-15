@@ -137,6 +137,83 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Shared depth, node-visit, and materialized-byte expansion budget for `fval::flat` readers
+/// (prevents O(N * K) DAG / shared-slice amplification DoS across JSON, CBOR, Proto, and Serde).
+#[cfg(any(feature = "std", feature = "serde"))]
+pub(crate) struct FlatBudgetCell {
+    visited: core::cell::Cell<usize>,
+    bytes: core::cell::Cell<usize>,
+    max_items: usize,
+    max_bytes: usize,
+}
+
+#[cfg(any(feature = "std", feature = "serde"))]
+impl FlatBudgetCell {
+    #[inline]
+    pub(crate) fn for_val(val: fval::flat::Val<'_>) -> Self {
+        Self {
+            visited: core::cell::Cell::new(0),
+            bytes: core::cell::Cell::new(0),
+            max_items: fval::DEFAULT_MAX_ITEMS,
+            max_bytes: val
+                .flat_data_len()
+                .saturating_mul(8)
+                .saturating_add(64 * 1024),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn charge_node(&self, depth: usize) -> core::result::Result<(), fval::Error> {
+        if depth >= fval::DEFAULT_MAX_DEPTH {
+            return Err(fval::Error::DepthLimit);
+        }
+        let next = self
+            .visited
+            .get()
+            .checked_add(1)
+            .ok_or(fval::Error::ItemLimit)?;
+        if next > self.max_items {
+            return Err(fval::Error::ItemLimit);
+        }
+        self.visited.set(next);
+        self.charge_bytes(16)
+    }
+
+    #[inline]
+    pub(crate) fn charge_bytes(&self, n: usize) -> core::result::Result<(), fval::Error> {
+        let next = self
+            .bytes
+            .get()
+            .checked_add(n)
+            .ok_or(fval::Error::ItemLimit)?;
+        if next > self.max_bytes {
+            return Err(fval::Error::ItemLimit);
+        }
+        self.bytes.set(next);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn check_capacity(&self, count: usize) -> core::result::Result<(), fval::Error> {
+        if self.visited.get().saturating_add(count) > self.max_items {
+            return Err(fval::Error::ItemLimit);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn remaining_items(&self) -> usize {
+        self.max_items.saturating_sub(self.visited.get())
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes.get())
+    }
+}
+
 /// Byte stride for `PACKED` (`VEC`) scalar field types (pure `#![no_std]` helper).
 #[cfg(any(feature = "std", feature = "serde"))]
 pub(crate) fn packed_stride_nostd(

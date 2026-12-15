@@ -19,7 +19,7 @@ pub enum Event {
         component: i32,
         /// Destination method identifier.
         method: i32,
-        /// Owned CBOR map containing call parameters.
+        /// Owned fval map containing call parameters.
         params: Vec<u8>,
     },
     /// A list finished successfully.
@@ -47,23 +47,13 @@ pub enum Event {
 #[derive(Clone)]
 struct StackVal {
     bytes: Vec<u8>,
-    is_raw_bytes: bool,
 }
 impl StackVal {
     fn wire(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            is_raw_bytes: false,
-        }
+        Self { bytes }
     }
     fn as_val(&self) -> Result<crate::Val<'_>, Code> {
-        let v = crate::value(&self.bytes)?;
-        if self.is_raw_bytes
-            && let crate::Val::Text(s) = v
-        {
-            return Ok(crate::Val::Bytes(s));
-        }
-        Ok(v)
+        crate::value(&self.bytes)
     }
 }
 type Value = Result<StackVal, Code>;
@@ -91,7 +81,7 @@ struct Request {
     component: i32,
     /// Destination method identifier.
     method: i32,
-    /// Owned CBOR map containing call parameters.
+    /// Owned fval map containing call parameters.
     params: Vec<u8>,
 }
 struct Waiting {
@@ -180,21 +170,13 @@ fn pure(id: u64, values: &[StackVal], lim: &ProgramLimits, work: &mut u32) -> Va
     let mut arena = crate::arena::Arena::new(&mut storage);
     let b = values.get(1).map(|v| v.as_val()).transpose()?;
     let result = crate::apply(id, a, b, &mut arena, work)?;
-    let is_raw_bytes = matches!(result, crate::Val::Bytes(_));
     let bytes = encoded(lim.max_value_bytes, |w| crate::write_val(w, result))?;
-    Ok(StackVal {
-        bytes,
-        is_raw_bytes,
-    })
+    Ok(StackVal { bytes })
 }
 fn select(field: &[u8], val: &StackVal, lim: &ProgramLimits, work: &mut u32) -> Value {
     let result = crate::select_value(val.as_val()?, crate::one(field)?, work)?;
-    let is_raw_bytes = matches!(result, crate::Val::Bytes(_));
     let bytes = encoded(lim.max_value_bytes, |w| crate::write_val(w, result))?;
-    Ok(StackVal {
-        bytes,
-        is_raw_bytes,
-    })
+    Ok(StackVal { bytes })
 }
 fn gather(tasks: &mut Vec<Task>, build: Build, mut expressions: Vec<Vec<u8>>) -> Result<(), Code> {
     expressions.reverse();
@@ -532,14 +514,10 @@ impl Runner {
                         match kind {
                             1 => {
                                 let v = crate::constant(p)?;
-                                let is_raw_bytes = matches!(v, crate::Val::Bytes(_));
                                 let out = encoded(self.limits.max_value_bytes, |w| {
                                     crate::write_val(w, v)
                                 })?;
-                                s.values.push(Ok(StackVal {
-                                    bytes: out,
-                                    is_raw_bytes,
-                                }));
+                                s.values.push(Ok(StackVal { bytes: out }));
                             }
                             2 => {
                                 let f = crate::fields(p)?;

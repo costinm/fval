@@ -24,6 +24,17 @@ pub struct Pending {
     method: i32,
 }
 
+const TOKEN_MASK: u64 = (1u64 << 62) - 1;
+
+/// Deterministic 64-bit SplitMix64 mixing step mapped into `[1, 2^62 - 1]`.
+pub const fn mix_token_seed(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z = (z ^ (z >> 31)) & TOKEN_MASK;
+    if z == 0 { 1 } else { z }
+}
+
 /// Transport-independent correlation table for bounded in-flight calls.
 pub struct PendingCalls<const N: usize> {
     pending: [Option<Pending>; N],
@@ -32,11 +43,29 @@ pub struct PendingCalls<const N: usize> {
 
 impl<const N: usize> PendingCalls<N> {
     /// Construct an empty [`PendingCalls`] correlation table with fixed capacity `N`.
+    ///
+    /// Note: tokens start at `1` when created with `new()`. Prefer [`Self::with_seed`] or
+    /// call [`Self::reseed`] with platform entropy on boot so call tokens are unpredictable
+    /// and stale pre-reboot replies do not collide with new requests.
     pub const fn new() -> Self {
         Self {
             pending: [None; N],
             next: 0,
         }
+    }
+
+    /// Construct an empty [`PendingCalls`] table with initial token state seeded from `seed`.
+    pub const fn with_seed(seed: u64) -> Self {
+        Self {
+            pending: [None; N],
+            next: mix_token_seed(seed),
+        }
+    }
+
+    /// Re-seed the correlation token generator (for example, with fresh platform entropy on boot
+    /// or after transport reset) while preserving live in-flight slots.
+    pub fn reseed(&mut self, seed: u64) {
+        self.next = mix_token_seed(seed);
     }
 
     /// Synchronously reserve a correlation token, encode one call envelope, and invoke `send`.
@@ -274,7 +303,13 @@ pub fn prepare<'a, const N: usize>(
         _ => return Err(ERR_ARG),
     };
     validate(result)?;
-    if key == 7 && int(result).and_then(|n| i32::try_from(n).ok()).is_none() {
+    let valid_err = if let Some(n) = int(result) {
+        i32::try_from(n).is_ok()
+    } else {
+        let mut r = Reader::new(result);
+        matches!(r.next(), Some(Item::Bytes(_))) && r.rest().is_empty()
+    };
+    if key == 7 && !valid_err {
         return Err(ERR_ARG);
     }
     let mut w = Writer::new(out);
@@ -389,7 +424,9 @@ mod tests {
             reply(id, 13, 3, 6, &[0x01]),
             reply(id, 12, 4, 6, &[0x01]),
             reply(id + 1, 12, 3, 6, &[0x01]),
-            reply(id, 12, 3, 7, &[0x81, b'e']),
+            reply(id, 12, 3, 7, &[op::NONE]),
+            reply(id, 12, 3, 7, &[op::LIST, op::BREAK]),
+            reply(id, 12, 3, 7, &[0xe4, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]), // i64 out of i32 range
         ] {
             assert_eq!(
                 calls.forward(id, 1, &bad, &mut out, |_| Ok(()), |_| panic!()),
@@ -467,5 +504,58 @@ mod tests {
             ),
             0
         );
+
+        // Error replies produced by `encode_numeric_error` and `encode_numeric_error_code`
+        // both correlate cleanly through `PendingCalls::forward`.
+        let mut msg_err_buf = [0u8; 64];
+        for use_code in [false, true] {
+            calls
+                .invoke(3, 100, 12, 3, EMPTY, |token, _| {
+                    id = token;
+                    0
+                })
+                .unwrap();
+            let elen = if use_code {
+                crate::envelope::encode_numeric_error_code(12, 3, id, -42, &mut msg_err_buf).unwrap()
+            } else {
+                crate::envelope::encode_numeric_error(12, 3, id, b"boom", &mut msg_err_buf).unwrap()
+            };
+            assert_eq!(
+                calls.forward(id, 3, &msg_err_buf[..elen], &mut out, |_| Ok(()), |_| 0),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_calls_produce_distinct_tokens() {
+        let mut c1 = PendingCalls::<2>::with_seed(0x1234_5678_9abc_def0);
+        let mut c2 = PendingCalls::<2>::with_seed(0xfedc_ba98_7654_3210);
+        let mut t1 = 0;
+        let mut t2 = 0;
+        c1.invoke(0, 10, 1, 1, EMPTY, |tok, _| {
+            t1 = tok;
+            0
+        })
+        .unwrap();
+        c2.invoke(0, 10, 1, 1, EMPTY, |tok, _| {
+            t2 = tok;
+            0
+        })
+        .unwrap();
+        assert!(t1 > 0 && t1 < (1 << 62));
+        assert!(t2 > 0 && t2 < (1 << 62));
+        assert_ne!(t1, t2);
+        assert_ne!(t1, 1);
+
+        c1.reseed(0xaaaa_bbbb_cccc_dddd);
+        let mut t3 = 0;
+        c1.invoke(0, 10, 1, 1, EMPTY, |tok, _| {
+            t3 = tok;
+            0
+        })
+        .unwrap();
+        assert!(t3 > 0 && t3 < (1 << 62));
+        assert_ne!(t3, t1 + 1);
     }
 }

@@ -1,12 +1,11 @@
-//! Compatibility wrappers preserving the ergonomic method names from `mesh_api::cbor`
-//! and `mesh_api::fields` (`Writer`, `Reader`, `Item`, `get`, `get_uint`, `get_int`,
-//! `get_bool`, `get_bytes`, plus `bool`/`str`/`null`/`array`/`map` aliases) backed directly
-//! by [`crate::wire`].
+//! Compatibility wrappers preserving legacy framed-codec ergonomic method names
+//! (`Writer`, `Reader`, `Item`, `get`, `get_uint`, `get_int`, `get_bool`, `get_bytes`,
+//! plus `bool`/`str`/`null`/`array`/`map` aliases) backed directly by [`crate::wire`].
 
 use crate::wire::{Decoder, Encoder, SliceSink, Token};
 use crate::{Error, MAX_TAG, Result};
 
-/// Sticky-error fluent fixed-buffer Part 1 writer (drop-in style for `mesh_api::cbor::Writer`).
+/// Sticky-error fluent fixed-buffer Part 1 writer.
 pub struct Writer<'a> {
     enc: Encoder<SliceSink<'a>>,
     err: Option<Error>,
@@ -146,7 +145,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Alias for [`crate::wire::Token`] with convenience accessors matching `mesh_api::cbor::Item`.
+/// Alias for [`crate::wire::Token`] with convenience accessors.
 pub type Item<'a> = Token<'a>;
 
 impl<'a> Item<'a> {
@@ -180,7 +179,7 @@ impl<'a> Item<'a> {
     }
 }
 
-/// Copyable borrowing Part 1 reader (compat style for `mesh_api::cbor::Reader`).
+/// Copyable borrowing Part 1 reader.
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     dec: Decoder<'a>,
@@ -335,7 +334,7 @@ pub fn get_bytes(data: &[u8], tag: u32) -> Result<Option<&[u8]>> {
     }
 }
 
-/// Alias for [`get_bytes`] (compat name for `mesh_api::cbor::get_text`).
+/// Alias for [`get_bytes`] for reading a borrowed byte slice under `tag`.
 pub fn get_text(data: &[u8], tag: u32) -> Result<Option<&[u8]>> {
     get_bytes(data, tag)
 }

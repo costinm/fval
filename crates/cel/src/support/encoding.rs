@@ -337,7 +337,6 @@ pub(crate) enum Val<'a> {
     Bool(bool),
     Null,
     Bytes(&'a [u8]),
-    Text(&'a [u8]),
     List(Container<'a>),
     Map(Container<'a>),
 }
@@ -348,13 +347,7 @@ pub(crate) fn value(data: &[u8]) -> Result<Val<'_>, Code> {
         Item::Neg(n) => Val::Int(i32::try_from(n).map_err(|_| Code::Malformed)?),
         Item::Bool(b) => Val::Bool(b),
         Item::None => Val::Null,
-        Item::Bytes(s) => {
-            if core::str::from_utf8(s).is_ok() {
-                Val::Text(s)
-            } else {
-                Val::Bytes(s)
-            }
-        }
+        Item::Bytes(s) => Val::Bytes(s),
         Item::BeginList => Val::List(Container::Wire(data)),
         Item::BeginMap | Item::BeginTagged => Val::Map(Container::Wire(data)),
         _ => return Err(Code::Malformed),
@@ -370,13 +363,7 @@ pub(crate) fn wire_val_to_cel<'a>(
         Token::Neg(n) => Val::Int(i32::try_from(n).map_err(|_| Code::Malformed)?),
         Token::Bool(b) => Val::Bool(b),
         Token::None => Val::Null,
-        Token::Bytes(s) => {
-            if core::str::from_utf8(s).is_ok() {
-                Val::Text(s)
-            } else {
-                Val::Bytes(s)
-            }
-        }
+        Token::Bytes(s) => Val::Bytes(s),
         Token::BeginList => {
             let off = wv.wire_offset().ok_or(Code::Malformed)?;
             Val::List(Container::IndexedWire(iw, off))
@@ -404,14 +391,7 @@ pub(crate) fn flat_val_to_cel<'a>(
         }
         Kind::Bool => Val::Bool(fv.as_bool().map_err(|_| Code::Malformed)?),
         Kind::None => Val::Null,
-        Kind::Bytes => {
-            let s = fv.as_bytes().map_err(|_| Code::Malformed)?;
-            if core::str::from_utf8(s).is_ok() {
-                Val::Text(s)
-            } else {
-                Val::Bytes(s)
-            }
-        }
+        Kind::Bytes => Val::Bytes(fv.as_bytes().map_err(|_| Code::Malformed)?),
         Kind::List => {
             let (bw, wi) = fv.val_pos();
             Val::List(Container::Flat(f, bw as u32, wi as u32))
@@ -447,8 +427,7 @@ pub(crate) fn constant(data: &[u8]) -> Result<Val<'_>, Code> {
     match (k, item) {
         (1, Item::Uint(_) | Item::Neg(_)) | (2, Item::Uint(_)) => value(v),
         (3, Item::Bool(b)) => Ok(Val::Bool(b)),
-        (5, Item::Bytes(s)) => Ok(Val::Text(s)),
-        (6, Item::Bytes(s)) => Ok(Val::Bytes(s)),
+        (5 | 6, Item::Bytes(s)) => Ok(Val::Bytes(s)),
         (7, Item::None) if v == [op::NONE] => Ok(Val::Null),
         _ => Err(Code::Malformed),
     }
@@ -467,9 +446,6 @@ pub(crate) fn write_val<'a>(w: &mut Writer<'a>, v: Val<'_>) {
         }
         Val::Bytes(s) => {
             w.bytes(s);
-        }
-        Val::Text(s) => {
-            w.text_raw(s);
         }
         Val::List(c) | Val::Map(c) => match c {
             Container::Wire(s) => {
@@ -497,7 +473,7 @@ pub(crate) fn encoded_len(v: Val<'_>) -> Result<usize, Code> {
     let n = match v {
         Val::Int(_) => 9,
         Val::Bool(_) | Val::Null => 1,
-        Val::Bytes(s) | Val::Text(s) => s.len().checked_add(9).ok_or(Code::Size)?,
+        Val::Bytes(s) => s.len().checked_add(9).ok_or(Code::Size)?,
         Val::List(c) | Val::Map(c) => match c {
             Container::Wire(s) => s.len(),
             Container::IndexedWire(iw, off) => iw
@@ -631,7 +607,7 @@ pub(crate) fn lookup<'a>(
                     }
                     let found = match key {
                         Val::Int(i) => wv.get_int(i.into()).map_err(|_| Code::Malformed)?,
-                        Val::Text(s) | Val::Bytes(s) => {
+                        Val::Bytes(s) => {
                             wv.get_bytes(s).map_err(|_| Code::Malformed)?
                         }
                         Val::Bool(b) => wv.get_bool(b).map_err(|_| Code::Malformed)?,
@@ -675,7 +651,7 @@ pub(crate) fn lookup<'a>(
                 Kind::Map => {
                     let found = match key {
                         Val::Int(i) => fv.get_int(i.into()).map_err(|_| Code::Malformed)?,
-                        Val::Text(s) | Val::Bytes(s) => {
+                        Val::Bytes(s) => {
                             fv.get_bytes(s).map_err(|_| Code::Malformed)?
                         }
                         Val::Bool(b) => fv.get_bool(b).map_err(|_| Code::Malformed)?,
@@ -844,7 +820,7 @@ fn val_to_scalar<'a>(v: Val<'a>) -> Option<ScalarKey<'a>> {
             }
         }
         Val::Bool(b) => Some(ScalarKey::Bool(b)),
-        Val::Text(s) | Val::Bytes(s) => Some(ScalarKey::Bytes(s)),
+        Val::Bytes(s) => Some(ScalarKey::Bytes(s)),
         Val::Null | Val::List(_) | Val::Map(_) => None,
     }
 }
@@ -1223,7 +1199,7 @@ pub(crate) fn equal(a: Val<'_>, b: Val<'_>, work: &mut u32) -> Result<bool, Code
         (Val::Null, _) | (_, Val::Null) => false,
         (Val::Int(a), Val::Int(b)) => a == b,
         (Val::Bool(a), Val::Bool(b)) => a == b,
-        (Val::Text(a) | Val::Bytes(a), Val::Text(b) | Val::Bytes(b)) => {
+        (Val::Bytes(a), Val::Bytes(b)) => {
             if a.len() != b.len() {
                 false
             } else {

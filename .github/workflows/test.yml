@@ -1,0 +1,50 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust & C11 Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Check fval no_std and cbor features
+        run: |
+          cargo check --locked -p fval --no-default-features
+          cargo test --locked -p fval --features cbor --all-targets
+
+      - name: Check frpc no_std and all features
+        run: |
+          cargo check --locked -p frpc --no-default-features
+          cargo test --locked -p frpc --all-features --all-targets
+
+      - name: Check micro-cel no_std and all features
+        run: |
+          cargo check --locked -p micro-cel --no-default-features
+          cargo test --locked -p micro-cel --all-features
+
+      - name: Check include/framed.h compiles as C11
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '#include "framed.h"\nint main(void) { return 0; }\n' > "$tmp/test.c"
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude "$tmp/test.c" -o "$tmp/test"

@@ -2,8 +2,7 @@
 //!
 //! This module intentionally stays dependency-free and `#[repr(C)]`-clean so
 //! C hosts and `cbindgen` consumers can consume the wire/bus statuses without
-//! pulling in target-specific ABI constants (such as XIP `ABI_VERSION` or
-//! peripheral error codes).
+//! pulling in target-specific ABI constants or peripheral error codes.
 
 /// Operation succeeded.
 pub const OK: i32 = 0;

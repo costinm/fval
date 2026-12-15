@@ -9,7 +9,7 @@ encode the type of the value unless needed for framing.
 The result is more compact (less memory/flash) and easier to parse, with 1..2 bits per value
 overhead and smaller representation for most values.  
 
-See [SPEC.md](SPEC.md) for the wire (`fval2`) and aligned flat-buffer (`fval4`) specification, [alternatives.md](alternatives.md) for encoding trade-offs, and [BENCHMARKS.md](BENCHMARKS.md) for measured throughput and footprint.
+See [SPEC.md](SPEC.md) for the wire (`fval2`) and aligned flat-buffer (`fval4`) specification and [BENCHMARKS.md](BENCHMARKS.md) for measured throughput and footprint.
 
 ## Repository Layout
 

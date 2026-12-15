@@ -1048,3 +1048,420 @@ fn serde_struct_auto_tagged_tuple_last_wins_and_schema_roundtrips() {
         serde_bridge::from_wire_with_schema(&schema, 0, &schema_wire).unwrap();
     assert_eq!(decoded_wire, msg);
 }
+
+#[test]
+fn dag_memory_blowup_blocked_across_converters() {
+    use fval_convert::ConvertError;
+
+    fn build_dag_list_bytes() -> Vec<u8> {
+        let mut words: Vec<u32> = vec![0x6161_6161; 16_384]; // 65,536 bytes of 'a'
+        words.push(0); // wide_kind::SLICE
+        words.push(16_384); // target = word 0
+        words.push(65_536); // byte len
+        // Directory at word 16_387..16_487 (100 entries pointing to WIDE at word 16_384, rel=3)
+        words.extend(std::iter::repeat_n(0xD600_0003, 100));
+        // Root LIST footer (count = 100)
+        words.push(0xC000_0064);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn build_dag_tagged_bytes() -> Vec<u8> {
+        let mut words: Vec<u32> = vec![0x6161_6161; 16_384];
+        words.push(0);
+        words.push(16_384);
+        words.push(65_536);
+        words.extend(std::iter::repeat_n(0xD600_0003, 100));
+        // Root TAGGED directory at word 16_487: { 1: LIST(rel=100, count=100) }
+        words.push(1);
+        words.push(0xC000_0000 | (100 << 12) | 100);
+        words.push(0xCC00_0001);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    let list_bytes = build_dag_list_bytes();
+    let list_flat = Flat::from_bytes_validated(&list_bytes).unwrap();
+
+    #[cfg(feature = "json")]
+    assert_eq!(
+        json::to_json(list_flat.root()),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+    #[cfg(feature = "cbor")]
+    assert_eq!(
+        cbor::to_cbor(list_flat.root()),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+    #[cfg(feature = "serde")]
+    {
+        assert_eq!(
+            serde_bridge::from_flat::<Vec<String>>(&list_bytes),
+            Err(ConvertError::Fval(fval::Error::ItemLimit))
+        );
+        assert_eq!(
+            serde_bridge::from_flat_zero_copy::<Vec<&str>>(&list_bytes),
+            Err(serde_bridge::SerdeError::Fval(fval::Error::ItemLimit))
+        );
+    }
+
+    let msg_bytes = build_dag_tagged_bytes();
+    Flat::from_bytes_validated(&msg_bytes).unwrap();
+    let schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![TypeDef {
+            name: "DagMsg".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![FieldDef {
+                tag: 1,
+                name: "items".into(),
+                ftype: FieldType::String,
+                flags: FieldFlags(FieldFlags::REPEATED),
+                target: None,
+                defval: None,
+                meta: None,
+            }],
+            values: vec![],
+            oneofs: vec![],
+        }],
+    };
+    #[cfg(feature = "json")]
+    assert_eq!(
+        json::to_json_with_schema(&schema, 0, &msg_bytes),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+    #[cfg(feature = "cbor")]
+    assert_eq!(
+        cbor::to_cbor_with_schema(&schema, 0, &msg_bytes),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+    assert_eq!(
+        proto::to_proto(&schema, 0, &msg_bytes),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+    #[cfg(feature = "serde")]
+    {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct DagMsg {
+            #[allow(dead_code)]
+            items: Vec<String>,
+        }
+        assert_eq!(
+            serde_bridge::from_flat_with_schema::<DagMsg>(&schema, 0, &msg_bytes),
+            Err(ConvertError::Fval(fval::Error::ItemLimit))
+        );
+    }
+
+    // Any field containing a DAG subtree is also bounded in `to_proto`.
+    let any_schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![TypeDef {
+            name: "AnyMsg".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![FieldDef {
+                tag: 1,
+                name: "payload".into(),
+                ftype: FieldType::Any,
+                flags: FieldFlags::NONE,
+                target: None,
+                defval: None,
+                meta: None,
+            }],
+            values: vec![],
+            oneofs: vec![],
+        }],
+    };
+    assert_eq!(
+        proto::to_proto(&any_schema, 0, &msg_bytes),
+        Err(ConvertError::Fval(fval::Error::ItemLimit))
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn unsorted_large_map_and_struct_dedup_scales_linearly() {
+    use std::collections::BTreeMap;
+
+    let mut b = fval::flat::Builder::new_vec();
+    b.begin_map().unwrap();
+    // 5,000 entries (~220 KB flat), with duplicate keys requiring last-wins resolution.
+    for i in 0..2500u32 {
+        let key = format!("key_{i:04}_padding_0123456789abcdef012345");
+        b.bytes(key.as_bytes()).unwrap();
+        b.u64(i as u64).unwrap();
+    }
+    for i in (0..2500u32).rev() {
+        let key = format!("key_{i:04}_padding_0123456789abcdef012345");
+        b.bytes(key.as_bytes()).unwrap();
+        b.u64((i + 10_000) as u64).unwrap();
+    }
+    b.end().unwrap();
+    let flat_bytes = b.finish_vec().unwrap();
+    assert!(flat_bytes.len() > 160_000);
+
+    let start = std::time::Instant::now();
+    let decoded: BTreeMap<String, u32> = serde_bridge::from_flat(&flat_bytes).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(decoded.len(), 2500);
+    assert_eq!(
+        decoded["key_0000_padding_0123456789abcdef012345"],
+        10_000
+    );
+    assert_eq!(
+        decoded["key_2499_padding_0123456789abcdef012345"],
+        12_499
+    );
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "unsorted map dedup took too long: {elapsed:?}"
+    );
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_schema_range_check_and_nan_inf_roundtrip() {
+    use fval::flat::Builder;
+    use fval::schema::EnumVal;
+    use fval_convert::ConvertError;
+
+    let schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![
+            TypeDef {
+                name: "RangeAndFloats".into(),
+                kind: TypeKind::Tagged,
+                fields: vec![
+                    FieldDef {
+                        tag: 1,
+                        name: "i32_val".into(),
+                        ftype: FieldType::Sint,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 2,
+                        name: "u64_val".into(),
+                        ftype: FieldType::Uint,
+                        flags: FieldFlags(FieldFlags::BIT64),
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 3,
+                        name: "u32_val".into(),
+                        ftype: FieldType::Fixed32,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 4,
+                        name: "state".into(),
+                        ftype: FieldType::Enum,
+                        flags: FieldFlags::NONE,
+                        target: Some(1),
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 5,
+                        name: "f32_val".into(),
+                        ftype: FieldType::F32,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 6,
+                        name: "f64_val".into(),
+                        ftype: FieldType::F64,
+                        flags: FieldFlags::NONE,
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 7,
+                        name: "f32s".into(),
+                        ftype: FieldType::F32,
+                        flags: FieldFlags(FieldFlags::REPEATED | FieldFlags::PACKED),
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 8,
+                        name: "f64s".into(),
+                        ftype: FieldType::F64,
+                        flags: FieldFlags(FieldFlags::REPEATED | FieldFlags::PACKED),
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                    FieldDef {
+                        tag: 9,
+                        name: "i32s".into(),
+                        ftype: FieldType::Sint,
+                        flags: FieldFlags(FieldFlags::REPEATED | FieldFlags::PACKED),
+                        target: None,
+                        defval: None,
+                        meta: None,
+                    },
+                ],
+                values: vec![],
+                oneofs: vec![],
+            },
+            TypeDef {
+                name: "State".into(),
+                kind: TypeKind::Enum,
+                fields: vec![],
+                values: vec![EnumVal {
+                    name: "OK".into(),
+                    number: 1,
+                }],
+                oneofs: vec![],
+            },
+        ],
+    };
+
+    assert_eq!(
+        json::from_json_with_schema(&schema, 0, &serde_json::json!({"i32_val": 1099511627776_i64})),
+        Err(ConvertError::Fval(fval::Error::Bounds))
+    );
+    assert_eq!(
+        json::from_json_with_schema(&schema, 0, &serde_json::json!({"i32_val": -1099511627776_i64})),
+        Err(ConvertError::Fval(fval::Error::Bounds))
+    );
+    assert_eq!(
+        json::from_json_with_schema(&schema, 0, &serde_json::json!({"u32_val": 4294967296_u64})),
+        Err(ConvertError::Fval(fval::Error::Bounds))
+    );
+    assert_eq!(
+        json::from_json_with_schema(&schema, 0, &serde_json::json!({"state": 1099511627776_i64})),
+        Err(ConvertError::Fval(fval::Error::Bounds))
+    );
+    assert!(json::from_json_with_schema(
+        &schema,
+        0,
+        &serde_json::json!({"i32s": [1, 1099511627776_i64]}),
+    )
+    .is_err());
+
+    // 64-bit unsigned accepts 2^40 without overflow error.
+    let ok_u64 =
+        json::from_json_with_schema(&schema, 0, &serde_json::json!({"u64_val": 1099511627776_u64}))
+            .unwrap();
+    let ok_u64_flat = Flat::from_bytes(&ok_u64).unwrap();
+    assert_eq!(
+        ok_u64_flat.root().tag(2).unwrap().unwrap().as_u64(),
+        Ok(1u64 << 40)
+    );
+
+    // NaN / Infinity / -Infinity round-trip across untyped & schema JSON (scalar + packed).
+    let mut b = Builder::new_vec();
+    b.begin_tagged().unwrap();
+    b.u64(5).unwrap();
+    b.f32(f32::NAN).unwrap();
+    b.u64(6).unwrap();
+    b.f64(f64::NEG_INFINITY).unwrap();
+    let mut p32 = Vec::new();
+    p32.extend_from_slice(&f32::INFINITY.to_le_bytes());
+    p32.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    p32.extend_from_slice(&f32::NAN.to_le_bytes());
+    b.u64(7).unwrap();
+    b.vec(4, 3, &p32).unwrap();
+    let mut p64 = Vec::new();
+    p64.extend_from_slice(&f64::NAN.to_le_bytes());
+    p64.extend_from_slice(&f64::INFINITY.to_le_bytes());
+    b.u64(8).unwrap();
+    b.vec(8, 2, &p64).unwrap();
+    b.end().unwrap();
+    let raw = b.finish_vec().unwrap();
+    let raw_flat = Flat::from_bytes(&raw).unwrap();
+
+    let untyped_json = json::to_json(raw_flat.root()).unwrap();
+    assert_eq!(untyped_json["@5"], serde_json::json!("NaN"));
+    assert_eq!(untyped_json["@6"], serde_json::json!("-Infinity"));
+
+    let schema_json = json::to_json_with_schema(&schema, 0, &raw).unwrap();
+    let roundtrip = json::from_json_with_schema(&schema, 0, &schema_json).unwrap();
+    let rt_flat = Flat::from_bytes(&roundtrip).unwrap();
+    assert!(rt_flat.root().tag(5).unwrap().unwrap().as_f32().unwrap().is_nan());
+    assert_eq!(
+        rt_flat.root().tag(6).unwrap().unwrap().as_f64().unwrap(),
+        f64::NEG_INFINITY
+    );
+    let (s32, c32, rt_p32) = rt_flat.root().tag(7).unwrap().unwrap().as_vec().unwrap();
+    assert_eq!((s32, c32, rt_p32.len()), (4, 3, 12));
+    assert_eq!(f32::from_le_bytes(rt_p32[0..4].try_into().unwrap()), f32::INFINITY);
+    assert_eq!(f32::from_le_bytes(rt_p32[4..8].try_into().unwrap()), f32::NEG_INFINITY);
+    assert!(f32::from_le_bytes(rt_p32[8..12].try_into().unwrap()).is_nan());
+    let (s64, c64, rt_p64) = rt_flat.root().tag(8).unwrap().unwrap().as_vec().unwrap();
+    assert_eq!((s64, c64, rt_p64.len()), (8, 2, 16));
+    assert!(f64::from_le_bytes(rt_p64[0..8].try_into().unwrap()).is_nan());
+    assert_eq!(f64::from_le_bytes(rt_p64[8..16].try_into().unwrap()), f64::INFINITY);
+}
+
+#[test]
+fn proto_any_structured_roundtrip() {
+    use fval::flat::Builder;
+    use fval_convert::ConvertError;
+
+    let schema = Schema {
+        root_type: Some(0),
+        version: Some(1),
+        types: vec![TypeDef {
+            name: "AnyHolder".into(),
+            kind: TypeKind::Tagged,
+            fields: vec![FieldDef {
+                tag: 1,
+                name: "payload".into(),
+                ftype: FieldType::Any,
+                flags: FieldFlags::NONE,
+                target: None,
+                defval: None,
+                meta: None,
+            }],
+            values: vec![],
+            oneofs: vec![],
+        }],
+    };
+
+    let mut b = Builder::new_vec();
+    b.begin_tagged().unwrap();
+    b.u64(1).unwrap();
+    b.begin_map().unwrap();
+    b.bytes(b"k").unwrap();
+    b.begin_list().unwrap();
+    b.u64(1).unwrap();
+    b.i64(-2).unwrap();
+    b.bool(true).unwrap();
+    b.end().unwrap();
+    b.end().unwrap();
+    b.end().unwrap();
+    let flat_in = b.finish_vec().unwrap();
+
+    let wire = proto::to_proto(&schema, 0, &flat_in).unwrap();
+    let flat_out = proto::from_proto(&schema, 0, &wire).unwrap();
+    let out = Flat::from_bytes(&flat_out).unwrap();
+    let payload = out.root().tag(1).unwrap().unwrap();
+    assert_eq!(payload.kind(), Ok(fval::flat::Kind::Map));
+    let list = payload.get_bytes(b"k").unwrap().unwrap();
+    assert_eq!(list.kind(), Ok(fval::flat::Kind::List));
+    assert_eq!(list.len(), Ok(3));
+    assert_eq!(list.at(1).unwrap().as_i64(), Ok(-2));
+
+    // Reject trailing garbage inside a FieldType::Any wire payload.
+    // Proto field 1, wire type 2 (len=2): [TRUE, FALSE]
+    let bad_wire = [0x0A, 0x02, fval::wire::op::TRUE, fval::wire::op::FALSE];
+    assert_eq!(
+        proto::from_proto(&schema, 0, &bad_wire),
+        Err(ConvertError::Fval(fval::Error::Invalid))
+    );
+}

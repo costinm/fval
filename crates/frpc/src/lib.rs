@@ -1,4 +1,4 @@
-//! Mesh-neutral RPC, zero-copy packet pool, and link/stream contracts built on `fval`.
+//! Transport-neutral RPC, zero-copy packet pool, and link/stream contracts built on `fval`.
 //!
 //! `frpc` intentionally stays `#![no_std]` with zero async executor, socket, QUIC, SSH,
 //! or platform dependencies. Only [`status`] is exposed to `cbindgen` consumers; all other
@@ -49,11 +49,10 @@ pub mod spec;
 pub mod stream;
 
 pub use envelope::{
-    DeviceEnvelope, DevicePrefix, DevicePrefixDecode, DeviceRecord, Envelope, MAX_ENVELOPE_BYTES,
-    Name, PrefixDecode, Record, decode, decode_any, decode_device, decode_device_envelope_prefix,
-    decode_device_prefix, decode_device_request_prefix, decode_envelope_prefix, decode_prefix,
-    destination, encode_numeric_bytes_response, encode_numeric_empty_request, encode_numeric_error,
-    encode_numeric_response, encode_numeric_response_into, prepend_numeric_header,
+    DeviceEnvelope, DevicePrefix, Envelope, MAX_ENVELOPE_BYTES, Name, PrefixDecode, Record, decode,
+    decode_any, decode_device_request_prefix, decode_envelope_prefix, decode_prefix, destination,
+    encode_numeric_empty_request, encode_numeric_error, encode_numeric_error_code,
+    encode_numeric_response, encode_numeric_response_into,
 };
 #[cfg(feature = "alloc")]
 pub use envelope::encode_error_header;

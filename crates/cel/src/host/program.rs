@@ -223,7 +223,7 @@ pub enum LocalEvent {
         component: i32,
         /// Destination method identifier.
         method: i32,
-        /// Owned CBOR map containing call parameters.
+        /// Owned `fval` map containing call parameters.
         params: Vec<u8>,
     },
     /// A list finished successfully.

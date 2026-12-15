@@ -673,8 +673,14 @@ mod lazy_pool {
     ///
     /// Slots start unallocated and acquire 16-byte-aligned backing storage on demand,
     /// keeping up to `keep` (default `2`) idle buffers cached so steady-state transfers
-    /// avoid global allocator traffic while bursts above `keep` reclaim memory immediately
-    /// on last release.
+    /// avoid global allocator traffic while bursts above `keep` reclaim memory on normal
+    /// [`LazyPacket`] drop.
+    ///
+    /// **Interrupt / ISR safety:** Normal `Drop for LazyPacket` may deallocate excess burst
+    /// buffers or (if the [`LazyPool`] itself was dropped) free the backing `LazyInner` state.
+    /// Hard interrupt handlers must use [`StaticPool`](super::StaticPool), or task-backed RX
+    /// callbacks keeping `LazyPool` alive can pair [`LazyPool::acquire_cached`] with
+    /// [`LazyPool::release_cached`] and call [`LazyPool::trim`] from task context.
     #[derive(Clone)]
     pub struct LazyPool {
         inner: Arc<LazyInner>,
@@ -685,6 +691,10 @@ mod lazy_pool {
     /// Intentionally `Send` + `!Sync` (`PhantomData<*const ()>`): cross-thread sharing uses
     /// [`PoolPacket::try_clone`], ensuring `&mut self` + `refs == 1` guarantees non-aliased
     /// exclusive access to the underlying slot buffer.
+    ///
+    /// Dropping a [`LazyPacket`] may invoke the global allocator (`dealloc`) if `buffers >
+    /// keep` or if it holds the final `Arc` reference to the pool; use
+    /// [`LazyPool::release_cached`] when releasing without deallocation.
     pub struct LazyPacket {
         pool: Arc<LazyInner>,
         slot_idx: usize,
@@ -874,7 +884,11 @@ mod lazy_pool {
         }
 
         /// Synchronously acquire a slot only from already-cached warm buffers, never
-        /// invoking the global allocator (intended for interrupt-like or latency-critical RX).
+        /// invoking the global allocator.
+        ///
+        /// Pair with [`LazyPool::release_cached`] (while `LazyPool` remains alive) to avoid
+        /// allocator calls on both acquire and release, and use [`StaticPool`](super::StaticPool)
+        /// if drops can outlive the pool or run inside hard interrupt handlers.
         pub fn acquire_cached(&self, reserve: usize) -> Result<LazyPacket, PoolError> {
             let slot = self.acquire_slot(reserve, 0).ok_or(PoolError::Exhausted)?;
             let h = self.inner.headroom;
@@ -884,6 +898,24 @@ mod lazy_pool {
                 range: h..h,
                 _not_sync: PhantomData,
             })
+        }
+
+        /// Synchronously return `pkt` to the warm slot pool without ever invoking `dealloc`.
+        ///
+        /// While `&self` is alive, `LazyInner`'s `Arc` count stays `>= 2` and excess burst
+        /// buffers remain cached until [`LazyPool::trim`] runs in task context. Falls back
+        /// to normal drop if `pkt` was allocated from a different pool.
+        pub fn release_cached(&self, pkt: LazyPacket) {
+            if !Arc::ptr_eq(&self.inner, &pkt.pool) {
+                drop(pkt);
+                return;
+            }
+            let mut pkt = core::mem::ManuallyDrop::new(pkt);
+            release_lazy_inner(&self.inner, pkt.slot_idx, false);
+            // SAFETY: `pkt` is `ManuallyDrop`, none of its remaining fields (`usize`, `Range`,
+            // `PhantomData`) need destruction, and `&self` holds a live `Arc` clone so
+            // decrementing `pkt.pool` cannot reach zero or deallocate `LazyInner`.
+            unsafe { core::ptr::drop_in_place(&mut pkt.pool) };
         }
 
         fn claim_slot(&self, i: usize, allocate: u8) -> i8 {
@@ -978,11 +1010,11 @@ mod lazy_pool {
         }
 
         fn release_slot(&self, slot: usize) {
-            release_lazy_inner(&self.inner, slot);
+            release_lazy_inner(&self.inner, slot, true);
         }
     }
 
-    fn release_lazy_inner(inner: &LazyInner, slot: usize) {
+    fn release_lazy_inner(inner: &LazyInner, slot: usize, reclaim_excess: bool) {
         if slot >= inner.slots {
             return;
         }
@@ -1005,17 +1037,19 @@ mod lazy_pool {
                     }
                 }
             }
-            // Last reference (`r == 1`): reclaim buffer immediately if total cached+active
-            // buffers would exceed `in_use + keep`.
-            let in_use =
-                (inner.slots as u32).saturating_sub(inner.free_count.load(Ordering::Acquire));
-            let buffers = inner.buffers.load(Ordering::Acquire);
-            let keep = inner.keep.load(Ordering::Acquire);
-            if buffers + 1 > in_use + keep {
-                let old = inner.mem[slot].swap(ptr::null_mut(), Ordering::AcqRel);
-                if !old.is_null() {
-                    unsafe { free_slot_buf(old, inner.slot_size) };
-                    inner.buffers.fetch_sub(1, Ordering::AcqRel);
+            // Last reference (`r == 1`): reclaim buffer immediately when allowed if
+            // total cached+active buffers would exceed `in_use + keep`.
+            if reclaim_excess {
+                let in_use =
+                    (inner.slots as u32).saturating_sub(inner.free_count.load(Ordering::Acquire));
+                let buffers = inner.buffers.load(Ordering::Acquire);
+                let keep = inner.keep.load(Ordering::Acquire);
+                if buffers + 1 > in_use + keep {
+                    let old = inner.mem[slot].swap(ptr::null_mut(), Ordering::AcqRel);
+                    if !old.is_null() {
+                        unsafe { free_slot_buf(old, inner.slot_size) };
+                        inner.buffers.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             }
             inner.refs[slot].store(0, Ordering::Release);
@@ -1146,7 +1180,7 @@ mod lazy_pool {
 
     impl Drop for LazyPacket {
         fn drop(&mut self) {
-            release_lazy_inner(&self.pool, self.slot_idx);
+            release_lazy_inner(&self.pool, self.slot_idx, true);
         }
     }
 }
@@ -1256,6 +1290,17 @@ mod tests {
         t2.join().unwrap();
 
         pool.set_keep(0);
+        pool.trim();
+        assert_eq!(pool.allocated(), 0);
+
+        // `release_cached` retains buffers even when `keep == 0` (no dealloc) until `trim()`.
+        let p1 = pool.alloc().unwrap();
+        let p2 = pool.alloc().unwrap();
+        assert_eq!(pool.allocated(), 2);
+        pool.release_cached(p1);
+        pool.release_cached(p2);
+        assert_eq!(pool.allocated(), 2);
+        assert_eq!(pool.cached_available(), 2);
         pool.trim();
         assert_eq!(pool.allocated(), 0);
     }

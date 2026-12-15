@@ -36,6 +36,29 @@ pub struct Service {
     alarm: u64,
 }
 impl Service {
+    /// Construct an empty [`Service`].
+    ///
+    /// Prefer [`Self::with_seed`] or call [`Self::reseed`] with platform entropy on boot so
+    /// outgoing call tokens are unpredictable and stale pre-reboot replies cannot collide.
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            next: 0,
+            alarm: 0,
+        }
+    }
+    /// Construct an empty [`Service`] with its call token generator seeded from `seed`.
+    pub const fn with_seed(seed: u64) -> Self {
+        Self {
+            active: None,
+            next: frpc::call::mix_token_seed(seed),
+            alarm: 0,
+        }
+    }
+    /// Re-seed the outgoing call token generator while keeping active state intact.
+    pub fn reseed(&mut self, seed: u64) {
+        self.next = frpc::call::mix_token_seed(seed);
+    }
     /// Drop the active program and all retained correlation state.
     pub fn clear(&mut self) {
         self.active = None;
@@ -420,6 +443,14 @@ impl<const N: usize> Default for LegacyCalls<N> {
     }
 }
 impl<const N: usize> LegacyCalls<N> {
+    /// Construct a `LegacyCalls` correlation table with its token generator seeded from `seed`.
+    pub const fn with_seed(seed: u64) -> Self {
+        Self(frpc::call::PendingCalls::with_seed(seed))
+    }
+    /// Re-seed the legacy correlation token generator.
+    pub fn reseed(&mut self, seed: u64) {
+        self.0.reseed(seed);
+    }
     /// Reserve a legacy correlation token and send its envelope; roll back on send failure.
     pub fn invoke(
         &mut self,

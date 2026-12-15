@@ -485,7 +485,7 @@ fn emit_rust_service(out: &mut String, svc: &PlannedService, opts: &ServiceGenOp
     );
     let _ = writeln!(
         out,
-        "pub fn {}_dispatch_fval<H: {trait_name}>(\n    handler: &mut H,\n    method_id: u32,\n    req_wire: &[u8],\n    resp_out: &mut [u8],\n) -> Result<usize, i32> {{",
+        "pub fn {}_dispatch_fval<H: {trait_name}>(\n    handler: &mut H,\n    method_id: u32,\n    req_wire: &[u8],\n    resp_out: &mut [u8],\n) -> core::result::Result<usize, i32> {{",
         svc.rust_snake
     );
     if svc.methods.is_empty() {
@@ -525,7 +525,7 @@ fn emit_rust_service(out: &mut String, svc: &PlannedService, opts: &ServiceGenOp
         );
         let _ = writeln!(
             out,
-            "pub async fn {}_dispatch_fval_async<H: {async_trait}>(\n    handler: &mut H,\n    method_id: u32,\n    req_wire: &[u8],\n    resp_out: &mut [u8],\n) -> Result<usize, i32> {{",
+            "pub async fn {}_dispatch_fval_async<H: {async_trait}>(\n    handler: &mut H,\n    method_id: u32,\n    req_wire: &[u8],\n    resp_out: &mut [u8],\n) -> core::result::Result<usize, i32> {{",
             svc.rust_snake
         );
         if svc.methods.is_empty() {
@@ -616,13 +616,13 @@ fn rust_sync_method_sig(m: &PlannedMethod) -> String {
     let fname = &m.rust_fn_name;
     match (&m.request, &m.response) {
         (ShapeKind::Empty, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self) -> Result<(), i32>")
+            format!("fn {fname}(&mut self) -> core::result::Result<(), i32>")
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self, request: &{rust_name}) -> Result<(), i32>")
+            format!("fn {fname}(&mut self, request: &{rust_name}) -> core::result::Result<(), i32>")
         }
         (ShapeKind::Empty, ShapeKind::Pod { rust_name, .. }) => {
-            format!("fn {fname}(&mut self, response: &mut {rust_name}) -> Result<(), i32>")
+            format!("fn {fname}(&mut self, response: &mut {rust_name}) -> core::result::Result<(), i32>")
         }
         (
             ShapeKind::Pod {
@@ -632,22 +632,22 @@ fn rust_sync_method_sig(m: &PlannedMethod) -> String {
                 rust_name: resp, ..
             },
         ) => {
-            format!("fn {fname}(&mut self, request: &{req}, response: &mut {resp}) -> Result<(), i32>")
+            format!("fn {fname}(&mut self, request: &{req}, response: &mut {resp}) -> core::result::Result<(), i32>")
         }
         (ShapeKind::RawWire, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8]) -> Result<(), i32>")
+            format!("fn {fname}(&mut self, req_wire: &[u8]) -> core::result::Result<(), i32>")
         }
         (ShapeKind::Empty, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, resp_out: &mut [u8]) -> Result<usize, i32>")
+            format!("fn {fname}(&mut self, resp_out: &mut [u8]) -> core::result::Result<usize, i32>")
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, request: &{rust_name}, resp_out: &mut [u8]) -> Result<usize, i32>")
+            format!("fn {fname}(&mut self, request: &{rust_name}, resp_out: &mut [u8]) -> core::result::Result<usize, i32>")
         }
         (ShapeKind::RawWire, ShapeKind::Pod { rust_name, .. }) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8], response: &mut {rust_name}) -> Result<(), i32>")
+            format!("fn {fname}(&mut self, req_wire: &[u8], response: &mut {rust_name}) -> core::result::Result<(), i32>")
         }
         (ShapeKind::RawWire, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8], resp_out: &mut [u8]) -> Result<usize, i32>")
+            format!("fn {fname}(&mut self, req_wire: &[u8], resp_out: &mut [u8]) -> core::result::Result<usize, i32>")
         }
     }
 }
@@ -656,13 +656,13 @@ fn rust_async_method_sig(m: &PlannedMethod) -> String {
     let fname = &m.rust_fn_name;
     match (&m.request, &m.response) {
         (ShapeKind::Empty, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self) -> impl core::future::Future<Output = Result<(), i32>>")
+            format!("fn {fname}(&mut self) -> impl core::future::Future<Output = core::result::Result<(), i32>>")
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self, request: {rust_name}) -> impl core::future::Future<Output = Result<(), i32>>")
+            format!("fn {fname}(&mut self, request: {rust_name}) -> impl core::future::Future<Output = core::result::Result<(), i32>>")
         }
         (ShapeKind::Empty, ShapeKind::Pod { rust_name, .. }) => {
-            format!("fn {fname}(&mut self) -> impl core::future::Future<Output = Result<{rust_name}, i32>>")
+            format!("fn {fname}(&mut self) -> impl core::future::Future<Output = core::result::Result<{rust_name}, i32>>")
         }
         (
             ShapeKind::Pod {
@@ -672,22 +672,22 @@ fn rust_async_method_sig(m: &PlannedMethod) -> String {
                 rust_name: resp, ..
             },
         ) => {
-            format!("fn {fname}(&mut self, request: {req}) -> impl core::future::Future<Output = Result<{resp}, i32>>")
+            format!("fn {fname}(&mut self, request: {req}) -> impl core::future::Future<Output = core::result::Result<{resp}, i32>>")
         }
         (ShapeKind::RawWire, ShapeKind::Empty) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8]) -> impl core::future::Future<Output = Result<(), i32>>")
+            format!("fn {fname}(&mut self, req_wire: &[u8]) -> impl core::future::Future<Output = core::result::Result<(), i32>>")
         }
         (ShapeKind::Empty, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, resp_out: &mut [u8]) -> impl core::future::Future<Output = Result<usize, i32>>")
+            format!("fn {fname}(&mut self, resp_out: &mut [u8]) -> impl core::future::Future<Output = core::result::Result<usize, i32>>")
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, request: {rust_name}, resp_out: &mut [u8]) -> impl core::future::Future<Output = Result<usize, i32>>")
+            format!("fn {fname}(&mut self, request: {rust_name}, resp_out: &mut [u8]) -> impl core::future::Future<Output = core::result::Result<usize, i32>>")
         }
         (ShapeKind::RawWire, ShapeKind::Pod { rust_name, .. }) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8]) -> impl core::future::Future<Output = Result<{rust_name}, i32>>")
+            format!("fn {fname}(&mut self, req_wire: &[u8]) -> impl core::future::Future<Output = core::result::Result<{rust_name}, i32>>")
         }
         (ShapeKind::RawWire, ShapeKind::RawWire) => {
-            format!("fn {fname}(&mut self, req_wire: &[u8], resp_out: &mut [u8]) -> impl core::future::Future<Output = Result<usize, i32>>")
+            format!("fn {fname}(&mut self, req_wire: &[u8], resp_out: &mut [u8]) -> impl core::future::Future<Output = core::result::Result<usize, i32>>")
         }
     }
 }
@@ -817,31 +817,31 @@ fn emit_rust_async_dispatch_arm(out: &mut String, m: &PlannedMethod) {
 fn rust_vtable_fn_ptr(m: &PlannedMethod) -> String {
     match (&m.request, &m.response) {
         (ShapeKind::Empty, ShapeKind::Empty) => {
-            "Option<unsafe extern \"C\" fn(ctx: *mut c_void) -> i32>".to_owned()
+            "core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void) -> i32>".to_owned()
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::Empty) => {
-            format!("Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {rust_name}) -> i32>")
+            format!("core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {rust_name}) -> i32>")
         }
         (ShapeKind::Empty, ShapeKind::Pod { rust_name, .. }) => {
-            format!("Option<unsafe extern \"C\" fn(ctx: *mut c_void, response: *mut {rust_name}) -> i32>")
+            format!("core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, response: *mut {rust_name}) -> i32>")
         }
         (ShapeKind::Pod { rust_name: req, .. }, ShapeKind::Pod { rust_name: resp, .. }) => {
-            format!("Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {req}, response: *mut {resp}) -> i32>")
+            format!("core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {req}, response: *mut {resp}) -> i32>")
         }
         (ShapeKind::RawWire, ShapeKind::Empty) => {
-            "Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize) -> i32>".to_owned()
+            "core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize) -> i32>".to_owned()
         }
         (ShapeKind::Empty, ShapeKind::RawWire) => {
-            "Option<unsafe extern \"C\" fn(ctx: *mut c_void, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>".to_owned()
+            "core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>".to_owned()
         }
         (ShapeKind::Pod { rust_name, .. }, ShapeKind::RawWire) => {
-            format!("Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {rust_name}, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>")
+            format!("core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, request: *const {rust_name}, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>")
         }
         (ShapeKind::RawWire, ShapeKind::Pod { rust_name, .. }) => {
-            format!("Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize, response: *mut {rust_name}) -> i32>")
+            format!("core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize, response: *mut {rust_name}) -> i32>")
         }
         (ShapeKind::RawWire, ShapeKind::RawWire) => {
-            "Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>".to_owned()
+            "core::option::Option<unsafe extern \"C\" fn(ctx: *mut c_void, req_buf: *const u8, req_len: usize, resp_buf: *mut u8, resp_cap: usize, resp_len: *mut usize) -> i32>".to_owned()
         }
     }
 }

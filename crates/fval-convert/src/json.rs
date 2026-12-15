@@ -6,7 +6,7 @@ use fval::flat::{Builder, Flat, Kind, Val};
 use fval::schema::{FieldDef, FieldFlags, FieldType, Schema, TypeDef, TypeKind};
 use serde_json::{Map, Number, Value};
 
-use crate::{ConvertError, Result, b64_decode, b64_encode, get_type, packed_stride};
+use crate::{ConvertError, FlatBudgetCell, Result, b64_decode, b64_encode, get_type, packed_stride};
 
 /// Convert an untyped JSON [`Value`] into a Part 2 `Flat` buffer.
 pub fn from_json(value: &Value) -> Result<Vec<u8>> {
@@ -17,26 +17,12 @@ pub fn from_json(value: &Value) -> Result<Vec<u8>> {
 
 /// Convert a Part 2 `Val` into an untyped JSON [`Value`].
 pub fn to_json(val: Val<'_>) -> Result<Value> {
-    let mut visited = 0usize;
-    to_json_inner(val, 0, &mut visited)
+    let budget = FlatBudgetCell::for_val(val);
+    to_json_inner(val, 0, &budget)
 }
 
-#[inline]
-fn charge_json_node(depth: usize, visited: &mut usize) -> Result<()> {
-    if depth >= fval::DEFAULT_MAX_DEPTH {
-        return Err(ConvertError::Fval(fval::Error::DepthLimit));
-    }
-    *visited = visited
-        .checked_add(1)
-        .ok_or(ConvertError::Fval(fval::Error::ItemLimit))?;
-    if *visited > fval::DEFAULT_MAX_ITEMS {
-        return Err(ConvertError::Fval(fval::Error::ItemLimit));
-    }
-    Ok(())
-}
-
-fn to_json_inner(val: Val<'_>, depth: usize, visited: &mut usize) -> Result<Value> {
-    charge_json_node(depth, visited)?;
+fn to_json_inner(val: Val<'_>, depth: usize, budget: &FlatBudgetCell) -> Result<Value> {
+    budget.charge_node(depth)?;
     match val.kind()? {
         Kind::None => Ok(Value::Null),
         Kind::Bool => Ok(Value::Bool(val.as_bool()?)),
@@ -44,18 +30,15 @@ fn to_json_inner(val: Val<'_>, depth: usize, visited: &mut usize) -> Result<Valu
         Kind::Neg => Ok(Value::Number(Number::from(val.as_i64()?))),
         Kind::F32 => {
             let f = val.as_f32()? as f64;
-            Ok(Number::from_f64(f)
-                .map(Value::Number)
-                .unwrap_or(Value::Null))
+            Ok(f64_to_json(f))
         }
         Kind::F64 => {
             let f = val.as_f64()?;
-            Ok(Number::from_f64(f)
-                .map(Value::Number)
-                .unwrap_or(Value::Null))
+            Ok(f64_to_json(f))
         }
         Kind::Bytes => {
             let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
             match std::str::from_utf8(b) {
                 Ok(s) => Ok(Value::String(s.to_owned())),
                 Err(_) => Ok(Value::String(format!("base64:{}", b64_encode(b)))),
@@ -63,14 +46,16 @@ fn to_json_inner(val: Val<'_>, depth: usize, visited: &mut usize) -> Result<Valu
         }
         Kind::List | Kind::Set => {
             let n = val.len()?;
+            budget.check_capacity(n)?;
             let mut arr = Vec::with_capacity(n);
             for i in 0..n {
-                arr.push(to_json_inner(val.at(i)?, depth + 1, visited)?);
+                arr.push(to_json_inner(val.at(i)?, depth + 1, budget)?);
             }
             Ok(Value::Array(arr))
         }
         Kind::Vec => {
             let (stride, count, raw) = val.as_vec()?;
+            budget.charge_bytes(raw.len().saturating_add((count as usize).saturating_mul(4)))?;
             let mut arr = Vec::with_capacity(count as usize);
             for i in 0..count as usize {
                 let off = i * stride as usize;
@@ -91,29 +76,37 @@ fn to_json_inner(val: Val<'_>, depth: usize, visited: &mut usize) -> Result<Valu
         }
         Kind::Map => {
             let n = val.len()?;
+            budget.check_capacity(n)?;
             let mut obj = Map::with_capacity(n);
             for i in 0..n {
                 let (k, v) = val.pair_at(i)?;
+                budget.charge_node(depth + 1)?;
                 let key = match k.kind()? {
-                    Kind::Bytes => std::str::from_utf8(k.as_bytes()?)
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|_| format!("base64:{}", b64_encode(k.as_bytes().unwrap()))),
+                    Kind::Bytes => {
+                        let kb = k.as_bytes()?;
+                        budget.charge_bytes(kb.len())?;
+                        std::str::from_utf8(kb)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|_| format!("base64:{}", b64_encode(kb)))
+                    }
                     Kind::Uint => k.as_u64()?.to_string(),
                     Kind::Neg => k.as_i64()?.to_string(),
                     Kind::Bool => if k.as_bool()? { "true" } else { "false" }.to_owned(),
                     _ => return Err(ConvertError::Fval(fval::Error::InvalidKey)),
                 };
-                obj.insert(key, to_json_inner(v, depth + 1, visited)?);
+                obj.insert(key, to_json_inner(v, depth + 1, budget)?);
             }
             Ok(Value::Object(obj))
         }
         Kind::Tagged => {
             let n = val.len()?;
+            budget.check_capacity(n)?;
             let mut obj = Map::with_capacity(n);
             for i in 0..n {
                 let (k, v) = val.pair_at(i)?;
+                budget.charge_node(depth + 1)?;
                 let tag = k.as_u64()?;
-                obj.insert(format!("@{tag}"), to_json_inner(v, depth + 1, visited)?);
+                obj.insert(format!("@{tag}"), to_json_inner(v, depth + 1, budget)?);
             }
             Ok(Value::Object(obj))
         }
@@ -174,8 +167,8 @@ pub fn from_json_with_schema(schema: &Schema, type_idx: u32, value: &Value) -> R
 pub fn to_json_with_schema(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Value> {
     let flat = Flat::from_bytes(flat_bytes)?;
     flat.validate_all()?;
-    let mut visited = 0usize;
-    decode_message_json(schema, type_idx, flat.root(), 0, &mut visited)
+    let budget = FlatBudgetCell::for_val(flat.root());
+    decode_message_json(schema, type_idx, flat.root(), 0, &budget)
 }
 
 fn json_field_name(f: &FieldDef) -> &str {
@@ -246,7 +239,7 @@ fn encode_message_json(
     }
 }
 
-#[derive(Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 enum ParsedMapKey {
     Bool(bool),
     I64(i64),
@@ -274,11 +267,14 @@ fn encode_field_json(
             .as_object()
             .ok_or_else(|| ConvertError::Json(format!("expected object for map {}", f.name)))?;
         let mut dedup: Vec<(ParsedMapKey, &Value)> = Vec::with_capacity(obj.len());
+        let mut key_pos: BTreeMap<ParsedMapKey, usize> = BTreeMap::new();
         for (k, v) in obj {
             let parsed = parse_map_key_str(key_ft, key_bit64, k)?;
-            if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == parsed) {
-                slot.1 = v;
+            if let Some(&pos) = key_pos.get(&parsed) {
+                dedup[pos].1 = v;
             } else {
+                let pos = dedup.len();
+                key_pos.insert(parsed.clone(), pos);
                 dedup.push((parsed, v));
             }
         }
@@ -411,22 +407,32 @@ fn encode_scalar_json(
                 .ok_or_else(|| ConvertError::Json(format!("expected bool for {}", f.name)))?;
             Ok(b.bool(v)?)
         }
-        FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 => {
-            Ok(b.i64(json_to_i64(value)?)?)
+        FieldType::Int | FieldType::Sint | FieldType::Sfixed32 => {
+            let v = json_to_i64(value)?;
+            if (matches!(f.ftype, FieldType::Sfixed32) || !f.flags.has(FieldFlags::BIT64))
+                && i32::try_from(v).is_err()
+            {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(b.i64(v)?)
         }
-        FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => {
-            Ok(b.u64(json_to_u64(value)?)?)
+        FieldType::Uint | FieldType::Fixed32 => {
+            let v = json_to_u64(value)?;
+            if (matches!(f.ftype, FieldType::Fixed32) || !f.flags.has(FieldFlags::BIT64))
+                && u32::try_from(v).is_err()
+            {
+                return Err(ConvertError::Fval(fval::Error::Bounds));
+            }
+            Ok(b.u64(v)?)
         }
+        FieldType::Sfixed64 => Ok(b.i64(json_to_i64(value)?)?),
+        FieldType::Fixed64 => Ok(b.u64(json_to_u64(value)?)?),
         FieldType::F32 => {
-            let n = value
-                .as_f64()
-                .ok_or_else(|| ConvertError::Json(format!("expected float for {}", f.name)))?;
+            let n = json_to_f64(value, &f.name)?;
             Ok(b.f32(n as f32)?)
         }
         FieldType::F64 => {
-            let n = value
-                .as_f64()
-                .ok_or_else(|| ConvertError::Json(format!("expected double for {}", f.name)))?;
+            let n = json_to_f64(value, &f.name)?;
             Ok(b.f64(n)?)
         }
         FieldType::String => {
@@ -472,7 +478,38 @@ fn encode_enum_json(
             .ok_or_else(|| ConvertError::Json(format!("unknown enum value {s} for {}", td.name)))?;
         return Ok(b.i64(ev.number as i64)?);
     }
-    Ok(b.i64(json_to_i64(value)?)?)
+    let v = json_to_i64(value)?;
+    if i32::try_from(v).is_err() {
+        return Err(ConvertError::Fval(fval::Error::Bounds));
+    }
+    Ok(b.i64(v)?)
+}
+
+fn f64_to_json(v: f64) -> Value {
+    if let Some(n) = Number::from_f64(v) {
+        Value::Number(n)
+    } else if v.is_nan() {
+        Value::String("NaN".into())
+    } else if v.is_sign_positive() {
+        Value::String("Infinity".into())
+    } else {
+        Value::String("-Infinity".into())
+    }
+}
+
+fn json_to_f64(value: &Value, field: &str) -> Result<f64> {
+    if let Some(n) = value.as_f64() {
+        return Ok(n);
+    }
+    if let Some(s) = value.as_str() {
+        return match s {
+            "NaN" => Ok(f64::NAN),
+            "Infinity" => Ok(f64::INFINITY),
+            "-Infinity" => Ok(f64::NEG_INFINITY),
+            _ => Err(ConvertError::Json(format!("expected float for {field}"))),
+        };
+    }
+    Err(ConvertError::Json(format!("expected float for {field}")))
 }
 
 fn push_packed_elem_json(
@@ -506,15 +543,11 @@ fn push_packed_elem_json(
             out.extend_from_slice(&json_to_u64(item)?.to_le_bytes());
         }
         (FieldType::F32, 4) => {
-            let v = item
-                .as_f64()
-                .ok_or_else(|| ConvertError::Json("expected f32".into()))? as f32;
+            let v = json_to_f64(item, "f32")? as f32;
             out.extend_from_slice(&v.to_le_bytes());
         }
         (FieldType::F64, 8) => {
-            let v = item
-                .as_f64()
-                .ok_or_else(|| ConvertError::Json("expected f64".into()))?;
+            let v = json_to_f64(item, "f64")?;
             out.extend_from_slice(&v.to_le_bytes());
         }
         (FieldType::Enum, 4) => {
@@ -544,9 +577,9 @@ fn decode_message_json(
     type_idx: u32,
     val: Val<'_>,
     depth: usize,
-    visited: &mut usize,
+    budget: &FlatBudgetCell,
 ) -> Result<Value> {
-    charge_json_node(depth, visited)?;
+    budget.charge_node(depth)?;
     let td = get_type(schema, type_idx)?;
     if td.kind == TypeKind::Enum {
         return decode_enum_json(td, FieldFlags::NONE, val);
@@ -554,7 +587,7 @@ fn decode_message_json(
     let mut obj = Map::new();
     for f in &td.fields {
         if let Some(fv) = val.tag(f.tag)? {
-            let jv = decode_field_json(schema, f, fv, depth + 1, visited)?;
+            let jv = decode_field_json(schema, f, fv, depth + 1, budget)?;
             obj.insert(json_field_name(f).to_owned(), jv);
         }
     }
@@ -566,25 +599,36 @@ fn decode_field_json(
     f: &FieldDef,
     val: Val<'_>,
     depth: usize,
-    visited: &mut usize,
+    budget: &FlatBudgetCell,
 ) -> Result<Value> {
     if depth >= fval::DEFAULT_MAX_DEPTH {
         return Err(ConvertError::Fval(fval::Error::DepthLimit));
     }
     if f.flags.has(FieldFlags::MAP) {
+        budget.charge_node(depth)?;
         let key_ft = f
             .flags
             .map_key_ftype()?
             .ok_or_else(|| ConvertError::Schema("MAP flag missing key_ftype".into()))?;
         let n = val.len()?;
+        budget.check_capacity(n)?;
         let mut obj = Map::with_capacity(n);
         for i in 0..n {
             let (k, v) = val.pair_at(i)?;
+            budget.charge_node(depth)?;
             let ks = match key_ft {
-                FieldType::String => std::str::from_utf8(k.as_bytes()?)
-                    .map_err(|_| ConvertError::Utf8)?
-                    .to_owned(),
-                FieldType::Bytes => b64_encode(k.as_bytes()?),
+                FieldType::String => {
+                    let kb = k.as_bytes()?;
+                    budget.charge_bytes(kb.len())?;
+                    std::str::from_utf8(kb)
+                        .map_err(|_| ConvertError::Utf8)?
+                        .to_owned()
+                }
+                FieldType::Bytes => {
+                    let kb = k.as_bytes()?;
+                    budget.charge_bytes(kb.len())?;
+                    b64_encode(kb)
+                }
                 FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 => {
                     k.as_i64()?.to_string()
                 }
@@ -600,12 +644,14 @@ fn decode_field_json(
                 }
                 _ => return Err(ConvertError::Schema("unsupported map key type".into())),
             };
-            obj.insert(ks, decode_scalar_json(schema, f, v, depth, visited)?);
+            obj.insert(ks, decode_scalar_json(schema, f, v, depth, budget)?);
         }
         return Ok(Value::Object(obj));
     }
     if f.flags.has(FieldFlags::PACKED) && val.kind()? == Kind::Vec {
+        budget.charge_node(depth)?;
         let (stride, count, raw) = val.as_vec()?;
+        budget.charge_bytes(raw.len().saturating_add((count as usize).saturating_mul(4)))?;
         let expected_stride = packed_stride(f.ftype, f.flags)?;
         if stride != expected_stride {
             return Err(ConvertError::Schema(format!(
@@ -621,14 +667,16 @@ fn decode_field_json(
         return Ok(Value::Array(arr));
     }
     if f.flags.has(FieldFlags::REPEATED) || f.flags.has(FieldFlags::SET) || f.flags.has(FieldFlags::PACKED) {
+        budget.charge_node(depth)?;
         let n = val.len()?;
+        budget.check_capacity(n)?;
         let mut arr = Vec::with_capacity(n);
         for i in 0..n {
-            arr.push(decode_scalar_json(schema, f, val.at(i)?, depth, visited)?);
+            arr.push(decode_scalar_json(schema, f, val.at(i)?, depth, budget)?);
         }
         return Ok(Value::Array(arr));
     }
-    decode_scalar_json(schema, f, val, depth, visited)
+    decode_scalar_json(schema, f, val, depth, budget)
 }
 
 fn int64_to_json(v: i64, bit64: bool) -> Value {
@@ -654,12 +702,13 @@ fn decode_scalar_json(
     f: &FieldDef,
     val: Val<'_>,
     depth: usize,
-    visited: &mut usize,
+    budget: &FlatBudgetCell,
 ) -> Result<Value> {
     let bit64 = f.flags.has(FieldFlags::BIT64)
         || matches!(f.ftype, FieldType::Fixed64 | FieldType::Sfixed64);
     match f.ftype {
         FieldType::Bool => {
+            budget.charge_node(depth)?;
             let b = match val.kind()? {
                 Kind::Bool => val.as_bool()?,
                 _ => val.as_u64()? != 0,
@@ -667,38 +716,51 @@ fn decode_scalar_json(
             Ok(Value::Bool(b))
         }
         FieldType::Int | FieldType::Sint | FieldType::Sfixed32 | FieldType::Sfixed64 => {
+            budget.charge_node(depth)?;
             Ok(int64_to_json(val.as_i64()?, bit64))
         }
         FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => {
+            budget.charge_node(depth)?;
             Ok(uint64_to_json(val.as_u64()?, bit64))
         }
         FieldType::F32 => {
+            budget.charge_node(depth)?;
             let n = val.as_f32()? as f64;
-            Ok(Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null))
+            Ok(f64_to_json(n))
         }
         FieldType::F64 => {
+            budget.charge_node(depth)?;
             let n = val.as_f64()?;
-            Ok(Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null))
+            Ok(f64_to_json(n))
         }
         FieldType::String => {
-            let s = std::str::from_utf8(val.as_bytes()?).map_err(|_| ConvertError::Utf8)?;
+            budget.charge_node(depth)?;
+            let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            let s = std::str::from_utf8(b).map_err(|_| ConvertError::Utf8)?;
             Ok(Value::String(s.to_owned()))
         }
-        FieldType::Bytes => Ok(Value::String(b64_encode(val.as_bytes()?))),
+        FieldType::Bytes => {
+            budget.charge_node(depth)?;
+            let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            Ok(Value::String(b64_encode(b)))
+        }
         FieldType::Tagged => {
             let target = f
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
-            decode_message_json(schema, target, val, depth, visited)
+            decode_message_json(schema, target, val, depth, budget)
         }
         FieldType::Enum => {
+            budget.charge_node(depth)?;
             let target = f
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("enum {} missing target", f.name)))?;
             let td = get_type(schema, target)?;
             decode_enum_json(td, f.flags, val)
         }
-        FieldType::Any => to_json_inner(val, depth, visited),
+        FieldType::Any => to_json_inner(val, depth, budget),
     }
 }
 
@@ -736,11 +798,11 @@ fn decode_packed_elem_json(
         )),
         (FieldType::F32, 4) => {
             let v = f32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]) as f64;
-            Ok(Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
+            Ok(f64_to_json(v))
         }
         (FieldType::F64, 8) => {
             let v = f64::from_le_bytes(elem.try_into().unwrap());
-            Ok(Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
+            Ok(f64_to_json(v))
         }
         (FieldType::Enum, 4) => {
             let num = i32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);

@@ -3,7 +3,7 @@
 use fval::compat::Writer;
 use fval::wire::op;
 use micro_cel::{
-    Limits, NoInvoke, eval,
+    Limits, NoInvoke, eval, eval_flat, eval_indexed_wire,
     host::translate::{Schema, translate},
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -56,10 +56,82 @@ fn mixed_equality_and_unicode_size() {
         "1 != true",
         "[1] != [true]",
         "{1: 1} != {1: true}",
-        "size(\"é🙂\") == 2",
+        "size(\"é🙂\") == 6",
         "size(b\"é🙂\") == 6",
+        "\"a\" == b\"a\"",
+        "\"a\" < b\"b\"",
+        "\"a\" + b\"b\" == b\"ab\"",
     ] {
         assert_eq!(run(source), [op::TRUE], "{source}");
+    }
+}
+
+#[test]
+fn unified_bytes_consistent_across_wire_indexed_and_flat() {
+    let schema = Schema(vec![("utf8".into(), 1), ("raw".into(), 2)]);
+    let mut enc = fval::wire::Encoder::to_vec();
+    enc.begin_tagged().unwrap();
+    enc.u64(1).unwrap();
+    enc.bytes("é🙂".as_bytes()).unwrap();
+    enc.u64(2).unwrap();
+    enc.bytes(b"\xff\xfe\x00a").unwrap();
+    enc.end().unwrap();
+    let wire = enc.finish_vec();
+
+    let idx = fval::wire_index::build_index(&wire, fval::wire_index::WireIndexOptions::default())
+        .unwrap();
+    let iw = fval::wire_index::IndexedWire::from_bytes(&wire, &idx).unwrap();
+    let flat_bytes = fval::flat::from_wire_value(&wire).unwrap();
+    let flat = fval::flat::Flat::from_bytes(&flat_bytes).unwrap();
+
+    for source in [
+        "size(utf8) == 6",
+        "size(raw) == 4",
+        "utf8 + b\"!\" == b\"é🙂!\"",
+        "raw < utf8 || utf8 < raw",
+        "utf8 == b\"é🙂\"",
+        "raw == b\"\\xff\\xfe\\x00a\"",
+        "b\"\\x00\" in raw",
+        "utf8.startsWith(b\"é\")",
+    ] {
+        let compiled = translate(source, &schema).unwrap();
+        let mut scratch = [0u8; 8192];
+        let mut out_w = [0u8; 256];
+        let mut out_i = [0u8; 256];
+        let mut out_f = [0u8; 256];
+        let w_res = eval(
+            &compiled,
+            &wire,
+            &mut scratch,
+            &mut out_w,
+            Limits::default(),
+            &mut NoInvoke,
+        )
+        .unwrap()
+        .to_vec();
+        let i_res = eval_indexed_wire(
+            &compiled,
+            &iw,
+            &mut scratch,
+            &mut out_i,
+            Limits::default(),
+            &mut NoInvoke,
+        )
+        .unwrap()
+        .to_vec();
+        let f_res = eval_flat(
+            &compiled,
+            &flat,
+            &mut scratch,
+            &mut out_f,
+            Limits::default(),
+            &mut NoInvoke,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(w_res, [op::TRUE], "wire mismatch for {source}");
+        assert_eq!(i_res, [op::TRUE], "indexed mismatch for {source}");
+        assert_eq!(f_res, [op::TRUE], "flat mismatch for {source}");
     }
 }
 

@@ -205,7 +205,7 @@ fn component_rust_type(value_type: &str, required: bool, rows: &[String]) -> Str
         return if required {
             format!("Vec<{inner}>")
         } else {
-            format!("Option<Vec<{inner}>>")
+            format!("core::option::Option<Vec<{inner}>>")
         };
     }
     let base = match value_type {
@@ -232,7 +232,7 @@ fn component_rust_type(value_type: &str, required: bool, rows: &[String]) -> Str
     if required {
         base.to_owned()
     } else {
-        format!("Option<{base}>")
+        format!("core::option::Option<{base}>")
     }
 }
 
@@ -319,7 +319,7 @@ fn render_component_struct(
         for field in fields {
             out.push_str(&format!("    /// API field `{}`.\n", field.name));
             if !field.required {
-                out.push_str("    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n");
+                out.push_str("    #[serde(default, skip_serializing_if = \"core::option::Option::is_none\")]\n");
             }
             out.push_str(&format!(
                 "    pub {}: {},\n",
@@ -334,7 +334,7 @@ fn render_component_struct(
     out.push_str(
         "    /// Encode as a compact tag-keyed CBOR map.\n    pub fn encode_cbor(&self) -> Vec<u8> {\n        let mut size = 128;\n        loop {\n            let mut buf = vec![0u8; size];\n            if let Some(used) = self.encode_cbor_into(&mut buf) {\n                buf.truncate(used);\n                return buf;\n            }\n            size *= 2;\n        }\n    }\n\n",
     );
-    out.push_str("    /// Encode into `out`, returning the number of bytes written.\n    pub fn encode_cbor_into(&self, out: &mut [u8]) -> Option<usize> {\n");
+    out.push_str("    /// Encode into `out`, returning the number of bytes written.\n    pub fn encode_cbor_into(&self, out: &mut [u8]) -> core::option::Option<usize> {\n");
     if fields.is_empty() {
         out.push_str("        let _ = self;\n");
     }
@@ -383,7 +383,7 @@ fn render_component_struct(
 
     // Dual-key wire decoder: accepts both integer field tags (`1`) and UTF-8 string keys (`"value"`).
     out.push_str(
-        "    /// Decode from a map/tagged container keyed by either numeric field tags or UTF-8 field names.\n    pub fn decode_cbor(input: &[u8]) -> Result<Self, String> {\n        let mut d = fval::wire::Decoder::new(input);\n        d.begin_tagged_or_map().map_err(|_| \"not a CBOR map\")?;\n",
+        "    /// Decode from a map/tagged container keyed by either numeric field tags or UTF-8 field names.\n    pub fn decode_cbor(input: &[u8]) -> core::result::Result<Self, String> {\n        let mut d = fval::wire::Decoder::new(input);\n        d.begin_tagged_or_map().map_err(|_| \"not a CBOR map\")?;\n",
     );
     if fields.is_empty() {
         out.push_str(

@@ -19,7 +19,7 @@ pub use crate::serde_zero::{
 
 #[cfg(feature = "std")]
 mod std_bridge {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fmt;
 
     use fval::flat::{Builder, Flat, Kind, StagedSlot, Val, VecStorage};
@@ -31,7 +31,7 @@ mod std_bridge {
         SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
     };
 
-    use crate::{ConvertError, Result, get_type, packed_stride};
+    use crate::{ConvertError, FlatBudgetCell, Result, get_type, packed_stride};
 
     impl From<crate::serde_zero::SerdeError> for ConvertError {
         fn from(e: crate::serde_zero::SerdeError) -> Self {
@@ -96,10 +96,12 @@ pub fn from_wire<T: DeserializeOwned>(wire_bytes: &[u8]) -> Result<T> {
 
 /// Deserialize from any Part 2 [`Val`] handle without an external schema.
 pub fn from_val<'de, T: de::Deserialize<'de>>(val: Val<'de>) -> Result<T> {
+    let budget = FlatBudgetCell::for_val(val);
     T::deserialize(ValDeserializer {
         val,
         schema: None,
         depth: 0,
+        budget: &budget,
     })
 }
 
@@ -176,10 +178,12 @@ pub fn from_val_with_schema<'de, T: de::Deserialize<'de>>(
     val: Val<'de>,
 ) -> Result<T> {
     let _ = get_type(schema, root_type)?;
+    let budget = FlatBudgetCell::for_val(val);
     T::deserialize(ValDeserializer {
         val,
         schema: Some((schema, SchemaCtx::Type(root_type))),
         depth: 0,
+        budget: &budget,
     })
 }
 
@@ -1057,13 +1061,14 @@ impl SerializeStructVariant for FlatCompound<'_, '_> {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct ValDeserializer<'de> {
+struct ValDeserializer<'de, 'b> {
     val: Val<'de>,
     schema: Option<(&'de Schema, SchemaCtx<'de>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> ValDeserializer<'de> {
+impl<'de, 'b> ValDeserializer<'de, 'b> {
     #[inline]
     fn check_depth(&self) -> Result<()> {
         if self.depth >= fval::DEFAULT_MAX_DEPTH {
@@ -1078,18 +1083,40 @@ impl<'de> ValDeserializer<'de> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 enum StructKey<'de> {
     Borrowed(&'de str),
     Owned(String),
 }
 
 impl<'de> StructKey<'de> {
+    #[inline]
     fn as_str(&self) -> &str {
         match self {
             StructKey::Borrowed(s) => s,
             StructKey::Owned(s) => s.as_str(),
         }
+    }
+}
+
+impl PartialEq for StructKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl core::hash::Hash for StructKey<'_> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl core::borrow::Borrow<str> for StructKey<'_> {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -1099,16 +1126,27 @@ struct StructEntry<'de> {
     schema: Option<(&'de Schema, SchemaCtx<'de>)>,
 }
 
-fn push_struct_entry<'de>(entries: &mut Vec<StructEntry<'de>>, next: StructEntry<'de>) {
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|e| e.key.as_str() == next.key.as_str())
-    {
-        existing.val = next.val;
-        existing.schema = next.schema;
+fn push_struct_entry<'de>(
+    entries: &mut Vec<StructEntry<'de>>,
+    seen: &mut HashMap<StructKey<'de>, usize>,
+    next: StructEntry<'de>,
+) {
+    if let Some(&idx) = seen.get(next.key.as_str()) {
+        entries[idx].val = next.val;
+        entries[idx].schema = next.schema;
     } else {
+        let idx = entries.len();
+        seen.insert(next.key.clone(), idx);
         entries.push(next);
     }
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+enum BorrowedMapKey<'de> {
+    Bool(bool),
+    Uint(u64),
+    Neg(i64),
+    Bytes(&'de [u8]),
 }
 
 fn resolve_tag_entry<'de>(
@@ -1145,20 +1183,40 @@ fn resolve_tag_entry<'de>(
     })
 }
 
-impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
+impl<'de, 'b> de::Deserializer<'de> for ValDeserializer<'de, 'b> {
     type Error = ConvertError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.check_depth()?;
         match self.val.kind()? {
-            Kind::None => visitor.visit_unit(),
-            Kind::Bool => visitor.visit_bool(self.val.as_bool()?),
-            Kind::Uint => visitor.visit_u64(self.val.as_u64()?),
-            Kind::Neg => visitor.visit_i64(self.val.as_i64()?),
-            Kind::F32 => visitor.visit_f32(self.val.as_f32()?),
-            Kind::F64 => visitor.visit_f64(self.val.as_f64()?),
+            Kind::None => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_unit()
+            }
+            Kind::Bool => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_bool(self.val.as_bool()?)
+            }
+            Kind::Uint => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_u64(self.val.as_u64()?)
+            }
+            Kind::Neg => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_i64(self.val.as_i64()?)
+            }
+            Kind::F32 => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_f32(self.val.as_f32()?)
+            }
+            Kind::F64 => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_f64(self.val.as_f64()?)
+            }
             Kind::Bytes => {
+                self.budget.charge_node(self.depth)?;
                 let b = self.val.as_bytes()?;
+                self.budget.charge_bytes(b.len())?;
                 if let Ok(s) = std::str::from_utf8(b) {
                     visitor.visit_borrowed_str(s)
                 } else {
@@ -1172,6 +1230,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         let b = match self.val.kind()? {
             Kind::Bool => self.val.as_bool()?,
             _ => self.val.as_u64()? != 0,
@@ -1179,69 +1238,89 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
         visitor.visit_bool(b)
     }
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_i8(
             i8::try_from(self.val.as_i64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_i16(
             i16::try_from(self.val.as_i64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_i32(
             i32::try_from(self.val.as_i64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_i64(self.val.as_i64()?)
     }
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_u8(
             u8::try_from(self.val.as_u64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_u16(
             u16::try_from(self.val.as_u64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_u32(
             u32::try_from(self.val.as_u64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?,
         )
     }
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_u64(self.val.as_u64()?)
     }
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_f32(self.val.as_f32()?)
     }
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.budget.charge_node(self.depth)?;
         visitor.visit_f64(self.val.as_f64()?)
     }
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let s = std::str::from_utf8(self.val.as_bytes()?).map_err(|_| ConvertError::Utf8)?;
+        self.budget.charge_node(self.depth)?;
+        let b = self.val.as_bytes()?;
+        self.budget.charge_bytes(b.len())?;
+        let s = std::str::from_utf8(b).map_err(|_| ConvertError::Utf8)?;
         visitor.visit_borrowed_str(s)
     }
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.deserialize_str(visitor)
     }
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_borrowed_bytes(self.val.as_bytes()?)
+        self.budget.charge_node(self.depth)?;
+        let b = self.val.as_bytes()?;
+        self.budget.charge_bytes(b.len())?;
+        visitor.visit_borrowed_bytes(b)
     }
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_byte_buf(self.val.as_bytes()?.to_vec())
+        self.budget.charge_node(self.depth)?;
+        let b = self.val.as_bytes()?;
+        self.budget.charge_bytes(b.len())?;
+        visitor.visit_byte_buf(b.to_vec())
     }
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.check_depth()?;
         if self.val.is_none() {
+            self.budget.charge_node(self.depth)?;
             visitor.visit_none()
         } else {
             visitor.visit_some(self)
@@ -1257,18 +1336,24 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.check_depth()?;
+        self.budget.charge_node(self.depth)?;
         let elem_schema = self.child_elem_schema();
         match self.val.kind()? {
-            Kind::List | Kind::Set => visitor.visit_seq(ValSeq {
-                val: self.val,
-                idx: 0,
-                len: self.val.len()?,
-                schema: elem_schema,
-                depth: self.depth + 1,
-            }),
+            Kind::List | Kind::Set => {
+                let len = self.val.len()?;
+                self.budget.check_capacity(len)?;
+                visitor.visit_seq(ValSeq {
+                    val: self.val,
+                    idx: 0,
+                    len,
+                    schema: elem_schema,
+                    depth: self.depth + 1,
+                    budget: self.budget,
+                })
+            }
             Kind::Vec => {
-                let (stride, count, _) = self.val.as_vec()?;
+                let (stride, count, raw) = self.val.as_vec()?;
+                self.budget.charge_bytes(raw.len())?;
                 visitor.visit_seq(VecSeq {
                     val: self.val,
                     idx: 0,
@@ -1282,20 +1367,41 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.check_depth()?;
+        self.budget.charge_node(self.depth)?;
         let kind = self.val.kind()?;
         if !matches!(kind, Kind::Map | Kind::Tagged) {
             return Err(ConvertError::Serde("expected map or tagged container".into()));
         }
         let val_schema = self.child_elem_schema();
         let len = self.val.len()?;
+        self.budget.check_capacity(len)?;
         let mut pairs: Vec<(Val<'de>, Val<'de>)> = Vec::with_capacity(len);
-        for i in 0..len {
-            let (k, v) = self.val.pair_at(i)?;
-            if let Some(pos) = pairs.iter().position(|(ek, _)| val_keys_equal(*ek, k)) {
-                pairs[pos] = (k, v);
-            } else {
-                pairs.push((k, v));
+        if self.val.is_sorted() {
+            for i in 0..len {
+                pairs.push(self.val.pair_at(i)?);
+            }
+        } else {
+            let mut seen: BTreeMap<BorrowedMapKey<'de>, usize> = BTreeMap::new();
+            for i in 0..len {
+                let (k, v) = self.val.pair_at(i)?;
+                let bk = match k.kind()? {
+                    Kind::Bool => BorrowedMapKey::Bool(k.as_bool()?),
+                    Kind::Uint => BorrowedMapKey::Uint(k.as_u64()?),
+                    Kind::Neg => BorrowedMapKey::Neg(k.as_i64()?),
+                    Kind::Bytes => {
+                        let kb = k.as_bytes()?;
+                        self.budget.charge_bytes(kb.len())?;
+                        BorrowedMapKey::Bytes(kb)
+                    }
+                    _ => return Err(ConvertError::Fval(fval::Error::InvalidKey)),
+                };
+                if let Some(&pos) = seen.get(&bk) {
+                    pairs[pos] = (k, v);
+                } else {
+                    let pos = pairs.len();
+                    seen.insert(bk, pos);
+                    pairs.push((k, v));
+                }
             }
         }
         visitor.visit_map(ValMap {
@@ -1304,6 +1410,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
             pending_val: None,
             val_schema,
             depth: self.depth + 1,
+            budget: self.budget,
         })
     }
 
@@ -1313,43 +1420,52 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.check_depth()?;
+        self.budget.charge_node(self.depth)?;
         let schema_pair = match self.schema {
             Some((schema, ctx)) => ctx.resolve_record(schema)?.map(|td| (schema, td)),
             None => None,
         };
-        let mut entries: Vec<StructEntry<'de>> = Vec::new();
+        let n = self.val.len()?;
+        self.budget.check_capacity(n)?;
+        let mut entries: Vec<StructEntry<'de>> = Vec::with_capacity(n);
         match self.val.kind()? {
             Kind::Tagged => {
-                let n = self.val.len()?;
-                for i in 0..n {
-                    let (k, v) = self.val.pair_at(i)?;
-                    let tag = k.as_u64()?;
-                    let entry = resolve_tag_entry(tag, fields, schema_pair, v)?;
-                    push_struct_entry(&mut entries, entry);
+                if self.val.is_sorted() {
+                    for i in 0..n {
+                        let (k, v) = self.val.pair_at(i)?;
+                        let tag = k.as_u64()?;
+                        entries.push(resolve_tag_entry(tag, fields, schema_pair, v)?);
+                    }
+                } else {
+                    let mut seen: HashMap<StructKey<'de>, usize> = HashMap::with_capacity(n);
+                    for i in 0..n {
+                        let (k, v) = self.val.pair_at(i)?;
+                        let tag = k.as_u64()?;
+                        let entry = resolve_tag_entry(tag, fields, schema_pair, v)?;
+                        push_struct_entry(&mut entries, &mut seen, entry);
+                    }
                 }
             }
             Kind::List => {
-                let n = self.val.len()?;
                 for idx in 0..n {
                     let v = self.val.at(idx)?;
                     if v.is_none() {
                         continue;
                     }
                     let tag = (idx + 1) as u64;
-                    let entry = resolve_tag_entry(tag, fields, schema_pair, v)?;
-                    push_struct_entry(&mut entries, entry);
+                    entries.push(resolve_tag_entry(tag, fields, schema_pair, v)?);
                 }
             }
             Kind::Map => {
-                let n = self.val.len()?;
+                let mut seen: HashMap<StructKey<'de>, usize> = HashMap::with_capacity(n);
                 for i in 0..n {
                     let (k, v) = self.val.pair_at(i)?;
                     let entry = match k.kind()? {
                         Kind::Uint => resolve_tag_entry(k.as_u64()?, fields, schema_pair, v)?,
                         Kind::Bytes => {
-                            let s = std::str::from_utf8(k.as_bytes()?)
-                                .map_err(|_| ConvertError::Utf8)?;
+                            let kb = k.as_bytes()?;
+                            self.budget.charge_bytes(kb.len())?;
+                            let s = std::str::from_utf8(kb).map_err(|_| ConvertError::Utf8)?;
                             if let Some((schema, td)) = schema_pair
                                 && let Some(fd) = find_schema_field(td, s)
                             {
@@ -1377,7 +1493,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
                             ));
                         }
                     };
-                    push_struct_entry(&mut entries, entry);
+                    push_struct_entry(&mut entries, &mut seen, entry);
                 }
             }
             _ => {
@@ -1391,6 +1507,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
             idx: 0,
             pending: None,
             depth: self.depth + 1,
+            budget: self.budget,
         })
     }
 
@@ -1400,10 +1517,12 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.check_depth()?;
+        self.budget.charge_node(self.depth)?;
         match self.val.kind()? {
             Kind::Bytes => {
-                let s = std::str::from_utf8(self.val.as_bytes()?).map_err(|_| ConvertError::Utf8)?;
+                let b = self.val.as_bytes()?;
+                self.budget.charge_bytes(b.len())?;
+                let s = std::str::from_utf8(b).map_err(|_| ConvertError::Utf8)?;
                 if let Some((schema, ctx)) = self.schema
                     && let Some(ed) = ctx.resolve_enum(schema)?
                 {
@@ -1441,6 +1560,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
                     val: v,
                     schema: self.schema,
                     depth: self.depth + 1,
+                    budget: self.budget,
                 })
             }
             Kind::Tagged => {
@@ -1469,6 +1589,7 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
                     val: v,
                     schema: self.schema,
                     depth: self.depth + 1,
+                    budget: self.budget,
                 })
             }
             _ => Err(ConvertError::Serde(
@@ -1480,8 +1601,14 @@ impl<'de> de::Deserializer<'de> for ValDeserializer<'de> {
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.check_depth()?;
         match self.val.kind()? {
-            Kind::Uint => visitor.visit_string(self.val.as_u64()?.to_string()),
-            Kind::Neg => visitor.visit_string(self.val.as_i64()?.to_string()),
+            Kind::Uint => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_string(self.val.as_u64()?.to_string())
+            }
+            Kind::Neg => {
+                self.budget.charge_node(self.depth)?;
+                visitor.visit_string(self.val.as_i64()?.to_string())
+            }
             _ => self.deserialize_any(visitor),
         }
     }
@@ -1519,28 +1646,16 @@ fn enum_num_to_variant(
     )))
 }
 
-fn val_keys_equal(a: Val<'_>, b: Val<'_>) -> bool {
-    let (Ok(ka), Ok(kb)) = (a.kind(), b.kind()) else {
-        return false;
-    };
-    match (ka, kb) {
-        (Kind::Bool, Kind::Bool) => a.as_bool().ok() == b.as_bool().ok(),
-        (Kind::Uint, Kind::Uint) => a.as_u64().ok() == b.as_u64().ok(),
-        (Kind::Neg, Kind::Neg) => a.as_i64().ok() == b.as_i64().ok(),
-        (Kind::Bytes, Kind::Bytes) => a.as_bytes().ok() == b.as_bytes().ok(),
-        _ => false,
-    }
-}
-
-struct ValSeq<'de> {
+struct ValSeq<'de, 'b> {
     val: Val<'de>,
     idx: usize,
     len: usize,
     schema: Option<(&'de Schema, SchemaCtx<'de>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> SeqAccess<'de> for ValSeq<'de> {
+impl<'de, 'b> SeqAccess<'de> for ValSeq<'de, 'b> {
     type Error = ConvertError;
     fn next_element_seed<T: de::DeserializeSeed<'de>>(
         &mut self,
@@ -1555,6 +1670,7 @@ impl<'de> SeqAccess<'de> for ValSeq<'de> {
             val: elem,
             schema: self.schema,
             depth: self.depth,
+            budget: self.budget,
         })
         .map(Some)
     }
@@ -1712,15 +1828,16 @@ impl<'de> de::Deserializer<'de> for VecElemDeserializer<'de> {
     }
 }
 
-struct ValMap<'de> {
+struct ValMap<'de, 'b> {
     pairs: Vec<(Val<'de>, Val<'de>)>,
     idx: usize,
     pending_val: Option<Val<'de>>,
     val_schema: Option<(&'de Schema, SchemaCtx<'de>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> MapAccess<'de> for ValMap<'de> {
+impl<'de, 'b> MapAccess<'de> for ValMap<'de, 'b> {
     type Error = ConvertError;
     fn next_key_seed<K: de::DeserializeSeed<'de>>(
         &mut self,
@@ -1736,6 +1853,7 @@ impl<'de> MapAccess<'de> for ValMap<'de> {
             val: k,
             schema: None,
             depth: self.depth,
+            budget: self.budget,
         })
         .map(Some)
     }
@@ -1748,18 +1866,20 @@ impl<'de> MapAccess<'de> for ValMap<'de> {
             val: v,
             schema: self.val_schema,
             depth: self.depth,
+            budget: self.budget,
         })
     }
 }
 
-struct StructMapAccess<'de> {
+struct StructMapAccess<'de, 'b> {
     entries: Vec<StructEntry<'de>>,
     idx: usize,
     pending: Option<(Val<'de>, Option<(&'de Schema, SchemaCtx<'de>)>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> MapAccess<'de> for StructMapAccess<'de> {
+impl<'de, 'b> MapAccess<'de> for StructMapAccess<'de, 'b> {
     type Error = ConvertError;
     fn next_key_seed<K: de::DeserializeSeed<'de>>(
         &mut self,
@@ -1787,6 +1907,7 @@ impl<'de> MapAccess<'de> for StructMapAccess<'de> {
             val,
             schema,
             depth: self.depth,
+            budget: self.budget,
         })
     }
 }
@@ -1813,17 +1934,18 @@ impl<'a, 'de> de::Deserializer<'de> for StructKeyDeserializer<'a, 'de> {
     }
 }
 
-struct ValEnum<'de> {
+struct ValEnum<'de, 'b> {
     key: Val<'de>,
     resolved_name: Option<&'static str>,
     val: Val<'de>,
     schema: Option<(&'de Schema, SchemaCtx<'de>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> de::EnumAccess<'de> for ValEnum<'de> {
+impl<'de, 'b> de::EnumAccess<'de> for ValEnum<'de, 'b> {
     type Error = ConvertError;
-    type Variant = ValVariant<'de>;
+    type Variant = ValVariant<'de, 'b>;
     fn variant_seed<V: de::DeserializeSeed<'de>>(
         self,
         seed: V,
@@ -1835,6 +1957,7 @@ impl<'de> de::EnumAccess<'de> for ValEnum<'de> {
                 val: self.key,
                 schema: None,
                 depth: self.depth,
+                budget: self.budget,
             })?
         };
         Ok((
@@ -1843,18 +1966,20 @@ impl<'de> de::EnumAccess<'de> for ValEnum<'de> {
                 val: self.val,
                 schema: self.schema,
                 depth: self.depth,
+                budget: self.budget,
             },
         ))
     }
 }
 
-struct ValVariant<'de> {
+struct ValVariant<'de, 'b> {
     val: Val<'de>,
     schema: Option<(&'de Schema, SchemaCtx<'de>)>,
     depth: usize,
+    budget: &'b FlatBudgetCell,
 }
 
-impl<'de> de::VariantAccess<'de> for ValVariant<'de> {
+impl<'de, 'b> de::VariantAccess<'de> for ValVariant<'de, 'b> {
     type Error = ConvertError;
     fn unit_variant(self) -> Result<()> {
         Ok(())
@@ -1864,6 +1989,7 @@ impl<'de> de::VariantAccess<'de> for ValVariant<'de> {
             val: self.val,
             schema: self.schema,
             depth: self.depth,
+            budget: self.budget,
         })
     }
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
@@ -1872,6 +1998,7 @@ impl<'de> de::VariantAccess<'de> for ValVariant<'de> {
                 val: self.val,
                 schema: self.schema,
                 depth: self.depth,
+                budget: self.budget,
             },
             visitor,
         )
@@ -1886,6 +2013,7 @@ impl<'de> de::VariantAccess<'de> for ValVariant<'de> {
                 val: self.val,
                 schema: self.schema,
                 depth: self.depth,
+                budget: self.budget,
             },
             "",
             fields,

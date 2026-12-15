@@ -432,3 +432,117 @@ fn unsorted_flat_last_wins_chunked_rejection_and_depth_limit() {
         Err(SerdeError::Fval(fval::Error::DepthLimit))
     );
 }
+
+#[test]
+fn nostd_unsorted_large_struct_last_wins_and_dag_guard_zero_alloc() {
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct Pair<'a> {
+        a: u32,
+        b: &'a str,
+    }
+
+    // Build an unsorted TAGGED container with 4,000 duplicate entries in stack/heapless buffer:
+    // verifies O(N) backward-scan last-wins without quadratic blowup or heap allocation.
+    let mut flat_buf = vec![0u8; 64 * 1024];
+    let mut staged = vec![StagedSlot::Inline(0); 8200];
+    let flat_bytes = {
+        let mut b = Builder::new(
+            SliceStorage::new_aligned(&mut flat_buf).unwrap(),
+            SliceStaged::new(&mut staged),
+        );
+        b.begin_tagged().unwrap();
+        for i in 0..2000u64 {
+            b.u64(1).unwrap();
+            b.u64(i).unwrap();
+            b.u64(2).unwrap();
+            b.bytes(b"stale").unwrap();
+        }
+        b.u64(1).unwrap();
+        b.u64(777).unwrap();
+        b.u64(2).unwrap();
+        b.bytes(b"final").unwrap();
+        b.end().unwrap();
+        b.finish_storage().unwrap().into_written().len()
+    };
+    let slice = &flat_buf[..flat_bytes];
+    let start = std::time::Instant::now();
+    let pair: Pair<'_> = assert_zero_alloc(|| from_flat_zero_copy(slice).unwrap());
+    let elapsed = start.elapsed();
+    assert_eq!(
+        pair,
+        Pair {
+            a: 777,
+            b: "final"
+        }
+    );
+    assert!(
+        elapsed.as_secs_f64() < 0.5,
+        "unsorted zero-copy struct took too long: {elapsed:?}"
+    );
+
+    // Build an unsorted MAP container with both numeric tag keys and field-name string keys.
+    let mut map_buf = [0u8; 512];
+    let mut map_staged = [StagedSlot::Inline(0); 32];
+    let map_len = {
+        let mut b = Builder::new(
+            SliceStorage::new_aligned(&mut map_buf).unwrap(),
+            SliceStaged::new(&mut map_staged),
+        );
+        b.begin_map().unwrap();
+        b.u64(1).unwrap();
+        b.u64(10).unwrap();
+        b.bytes(b"a").unwrap();
+        b.u64(99).unwrap();
+        b.bytes(b"b").unwrap();
+        b.bytes(b"first").unwrap();
+        b.u64(2).unwrap();
+        b.bytes(b"last").unwrap();
+        b.end().unwrap();
+        b.finish_storage().unwrap().into_written().len()
+    };
+    let map_pair: Pair<'_> = assert_zero_alloc(|| from_flat_zero_copy(&map_buf[..map_len]).unwrap());
+    assert_eq!(
+        map_pair,
+        Pair {
+            a: 99,
+            b: "last"
+        }
+    );
+
+    // DAG shared slice blow-up is caught in zero-alloc mode with zero heap allocations.
+    #[derive(Debug, PartialEq)]
+    struct DagStrList;
+    impl<'de> Deserialize<'de> for DagStrList {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = DagStrList;
+                fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("seq of borrowed strs")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<DagStrList, A::Error> {
+                    while let Some(s) = seq.next_element::<&'de str>()? {
+                        core::hint::black_box(s);
+                    }
+                    Ok(DagStrList)
+                }
+            }
+            d.deserialize_seq(V)
+        }
+    }
+
+    let mut words: Vec<u32> = vec![0x6161_6161; 16_384];
+    words.push(0);
+    words.push(16_384);
+    words.push(65_536);
+    words.extend(std::iter::repeat_n(0xD600_0003, 100));
+    words.push(0xC000_0064);
+    let dag_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(
+        assert_zero_alloc(|| from_flat_zero_copy::<DagStrList>(&dag_bytes)),
+        Err(SerdeError::Fval(fval::Error::ItemLimit))
+    );
+}

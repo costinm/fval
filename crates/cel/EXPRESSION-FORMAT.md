@@ -17,32 +17,34 @@ by node kind: `1` constant, `2` identifier, `3` selection, `4` call, `5` list, `
 Comprehension (`7`) is unsupported. Payloads are:
 
 * Constant: `{k: value}`, where k=1 signed i32, 2 unsigned fitting i32,
-  3 boolean, 5 text, 6 bytes, 7 `NONE` (`0xF0` null); double (`4`) is unsupported.
+  3 boolean, 5 or 6 bytes (string/byte literals both evaluate to unified bytes),
+  7 `NONE` (`0xF0` null); double (`4`) is unsupported.
 * Identifier: `{1: unsignedTag}`. Contexts are `TAGGED` (`0xF4`) or `MAP` (`0xF3`)
   containers with unsigned integer tags (last-wins on repeats); a host schema
   maps source names to tags.
-* Selection: `{1: operand, 2: unsignedTagOrText}`.
+* Selection: `{1: operand, 2: unsignedTagOrBytes}`.
 * Call: `{1: functionId, 2: [arguments], 3: optionalTarget}`.
 * List: `{1: [expressions]}`. Struct: `{1: [[staticKey, expression], ...]}`;
-  static keys are text, bytes, or i32 integers, and repeated keys follow
-  last-wins semantics (text and bytes with identical bytes share the same key).
+  static keys are byte slices or i32 integers, and repeated keys follow
+  last-wins semantics.
 
 Function IDs: 1 `||`, 2 `&&`, 3 `!`, 4 `?:`, 5 `==`, 6 `!=`, 7 `<`,
 8 `<=`, 9 `>`, 10 `>=`, 11 `in`, 12 `+`, 13 unary `-`, 14 binary `-`,
 15 `*`, 16 `/`, 17 `%`, 18 index, 19 `size`, 20 `startsWith`,
 21 `endsWith`, 22 `contains`, 23 `call`, 24 `has`. Other IDs are unsupported.
 `call(component, method, params)` requires literal i32 component and method
-arguments and an evaluated CBOR map for parameters. `has` only converts a
+arguments and an evaluated `fval` map for parameters. `has` only converts a
 missing final selection/index into false; errors in the receiver or index
 propagate. Logical short circuiting can absorb ordinary expression errors,
 but not structural or resource errors. Lists and maps compare structurally;
-text and bytes compare by byte content. Other mixed-type equality is false,
-including inside containers. `size(text)` counts Unicode scalar values and
-`size(bytes)` counts bytes. String matching is byte-oriented. As a subset
-extension, `in` on text or bytes performs substring matching. Null equals null, but other null
-operations are type errors. CBOR undefined (`f7`) is not null and is rejected.
+all string/byte values are represented uniformly as raw bytes (`Val::Bytes`) and
+compare by byte content. Other mixed-type equality is false, including inside
+containers. `size(bytes)` counts byte length (no implicit UTF-8 validation or
+codepoint counting), and `<`/`<=`/`>`/`>=`, `+`, `in`, `startsWith`, `endsWith`,
+and `contains` operate directly on byte slices. Null equals null, but other null
+operations are type errors. Floats (`0xF7`/`0xF8`) and reserved opcodes are rejected.
 
-Values have scalar map keys (integer, boolean, text or bytes; duplicate keys use
+Values have scalar map keys (integer, boolean, or definite bytes; duplicate keys use
 last-wins), at most 128 entries per map, and nesting at most 32 levels; lists
 in expression literals have at most 128 elements. Each AST, variables value and
 callback value is capped at 16 KiB. Validation and evaluation run iteratively
@@ -55,7 +57,7 @@ Malformed -1004, Type -1005, NotFound -1006, Arith -1007 and Size -1008.
 `Invoke(i32)` preserves the component error code; integer conversion cannot
 distinguish a coincident invocation code from a micro-CEL code.
 
-## Program CBOR
+## Compiled `fval` wire programs
 
 The wire format is `{1: 1, 2: [list, ...]}`, with list
 `{1: name, 2: contextMap, 3: [rule, ...]}`. Names are nonempty, unique UTF-8.
@@ -66,5 +68,5 @@ map keys must be in ascending order and the decoder rejects trailing data.
 and value sizes, frames, node fuel and timeout. The generic `program::wire`
 encoder and decoder check structure and bounds, not full AST semantics.
 Use `host::program::compile`, `validate_program`, or checked `encode` on a
-trusted host before distributing compiled CBOR. TOML is a host input, not an
+trusted host before distributing compiled programs. TOML is a host input, not an
 on-device format.

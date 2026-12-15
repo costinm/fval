@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use fval::flat::{Builder, Flat, Kind, Val};
 use fval::schema::{FieldDef, FieldFlags, FieldType, Schema, TypeKind};
 
-use crate::{ConvertError, Result, get_type, packed_stride};
+use crate::{ConvertError, FlatBudgetCell, Result, get_type, packed_stride};
 
 const WT_VARINT: u32 = 0;
 const WT_FIXED64: u32 = 1;
@@ -27,8 +27,9 @@ pub fn from_proto(schema: &Schema, type_idx: u32, proto_bytes: &[u8]) -> Result<
 pub fn to_proto(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Vec<u8>> {
     let flat = Flat::from_bytes(flat_bytes)?;
     flat.validate_all()?;
+    let budget = FlatBudgetCell::for_val(flat.root());
     let mut out = Vec::new();
-    encode_proto_msg(schema, type_idx, flat.root(), &mut out, 0)?;
+    encode_proto_msg(schema, type_idx, flat.root(), &mut out, 0, &budget)?;
     Ok(out)
 }
 
@@ -545,7 +546,18 @@ fn decode_proto_scalar(
             let _ = std::str::from_utf8(s).map_err(|_| ConvertError::Utf8)?;
             Ok(b.bytes(s)?)
         }
-        (FieldType::Bytes | FieldType::Any, RawField::Len(s)) => Ok(b.bytes(s)?),
+        (FieldType::Bytes, RawField::Len(s)) => Ok(b.bytes(s)?),
+        (FieldType::Any, RawField::Len(s)) => {
+            if depth >= fval::DEFAULT_MAX_DEPTH {
+                return Err(ConvertError::Fval(fval::Error::DepthLimit));
+            }
+            let mut dec = fval::wire::Decoder::new(s);
+            b.push_from_wire(&mut dec)?;
+            if !dec.is_finished() {
+                return Err(ConvertError::Fval(fval::Error::Invalid));
+            }
+            Ok(())
+        }
         (FieldType::Tagged, RawField::Len(s)) => {
             let target = f
                 .target
@@ -565,14 +577,13 @@ fn encode_proto_msg(
     val: Val<'_>,
     out: &mut Vec<u8>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
-    if depth >= fval::DEFAULT_MAX_DEPTH {
-        return Err(ConvertError::Fval(fval::Error::DepthLimit));
-    }
+    budget.charge_node(depth)?;
     let td = get_type(schema, type_idx)?;
     for f in &td.fields {
         if let Some(fv) = val.tag(f.tag)? {
-            encode_proto_field(schema, f, fv, out, depth)?;
+            encode_proto_field(schema, f, fv, out, depth, budget)?;
         }
     }
     Ok(())
@@ -584,8 +595,10 @@ fn encode_proto_field(
     val: Val<'_>,
     out: &mut Vec<u8>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
     if f.flags.has(FieldFlags::MAP) {
+        budget.charge_node(depth)?;
         let key_ft = f
             .flags
             .map_key_ftype()?
@@ -615,8 +628,8 @@ fn encode_proto_field(
         for i in 0..val.len()? {
             let (k, v) = val.pair_at(i)?;
             let mut entry = Vec::new();
-            encode_proto_scalar(schema, &kf, k, &mut entry, depth + 1)?;
-            encode_proto_scalar(schema, &vf, v, &mut entry, depth + 1)?;
+            encode_proto_scalar(schema, &kf, k, &mut entry, depth + 1, budget)?;
+            encode_proto_scalar(schema, &vf, v, &mut entry, depth + 1, budget)?;
             put_varint(((f.tag as u64) << 3) | WT_LEN as u64, out);
             put_varint(entry.len() as u64, out);
             out.extend_from_slice(&entry);
@@ -625,7 +638,9 @@ fn encode_proto_field(
     }
 
     if f.flags.has(FieldFlags::PACKED) && val.kind()? == Kind::Vec {
+        budget.charge_node(depth)?;
         let (stride, count, raw) = val.as_vec()?;
+        budget.charge_bytes(raw.len())?;
         if count == 0 {
             return Ok(());
         }
@@ -642,13 +657,14 @@ fn encode_proto_field(
     }
 
     if f.flags.has(FieldFlags::REPEATED) || f.flags.has(FieldFlags::SET) || f.flags.has(FieldFlags::PACKED) {
+        budget.charge_node(depth)?;
         for i in 0..val.len()? {
-            encode_proto_scalar(schema, f, val.at(i)?, out, depth + 1)?;
+            encode_proto_scalar(schema, f, val.at(i)?, out, depth + 1, budget)?;
         }
         return Ok(());
     }
 
-    encode_proto_scalar(schema, f, val, out, depth + 1)
+    encode_proto_scalar(schema, f, val, out, depth + 1, budget)
 }
 
 fn encode_packed_elem_proto(
@@ -695,12 +711,14 @@ fn encode_proto_scalar(
     val: Val<'_>,
     out: &mut Vec<u8>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
     let bit64 = f.flags.has(FieldFlags::BIT64);
     let wt = wire_type_for(f.ftype);
-    put_varint(((f.tag as u64) << 3) | wt as u64, out);
     match f.ftype {
         FieldType::Bool => {
+            budget.charge_node(depth)?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             let b = match val.kind()? {
                 Kind::Bool => val.as_bool()?,
                 _ => val.as_u64()? != 0,
@@ -708,36 +726,72 @@ fn encode_proto_scalar(
             put_varint(u64::from(b), out);
         }
         FieldType::Int | FieldType::Enum => {
+            budget.charge_node(depth)?;
             let v = val.as_i64()?;
             if !bit64 && i32::try_from(v).is_err() {
                 return Err(ConvertError::Fval(fval::Error::Bounds));
             }
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             put_varint(v as u64, out);
         }
-        FieldType::Sint => put_varint(zigzag_enc(val.as_i64()?, bit64)?, out),
+        FieldType::Sint => {
+            budget.charge_node(depth)?;
+            let enc = zigzag_enc(val.as_i64()?, bit64)?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
+            put_varint(enc, out);
+        }
         FieldType::Uint => {
+            budget.charge_node(depth)?;
             let v = val.as_u64()?;
             if !bit64 && u32::try_from(v).is_err() {
                 return Err(ConvertError::Fval(fval::Error::Bounds));
             }
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             put_varint(v, out);
         }
         FieldType::Fixed32 => {
+            budget.charge_node(depth)?;
             let v = u32::try_from(val.as_u64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             out.extend_from_slice(&v.to_le_bytes());
         }
         FieldType::Sfixed32 => {
+            budget.charge_node(depth)?;
             let v = i32::try_from(val.as_i64()?)
                 .map_err(|_| ConvertError::Fval(fval::Error::Bounds))?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        FieldType::Fixed64 => out.extend_from_slice(&val.as_u64()?.to_le_bytes()),
-        FieldType::Sfixed64 => out.extend_from_slice(&val.as_i64()?.to_le_bytes()),
-        FieldType::F32 => out.extend_from_slice(&val.as_f32()?.to_le_bytes()),
-        FieldType::F64 => out.extend_from_slice(&val.as_f64()?.to_le_bytes()),
+        FieldType::Fixed64 => {
+            budget.charge_node(depth)?;
+            let v = val.as_u64()?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldType::Sfixed64 => {
+            budget.charge_node(depth)?;
+            let v = val.as_i64()?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldType::F32 => {
+            budget.charge_node(depth)?;
+            let v = val.as_f32()?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldType::F64 => {
+            budget.charge_node(depth)?;
+            let v = val.as_f64()?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
         FieldType::String | FieldType::Bytes => {
+            budget.charge_node(depth)?;
             let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             put_varint(b.len() as u64, out);
             out.extend_from_slice(b);
         }
@@ -746,14 +800,24 @@ fn encode_proto_scalar(
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
             let mut sub = Vec::new();
-            encode_proto_msg(schema, target, val, &mut sub, depth)?;
+            encode_proto_msg(schema, target, val, &mut sub, depth, budget)?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             put_varint(sub.len() as u64, out);
             out.extend_from_slice(&sub);
         }
         FieldType::Any => {
+            budget.charge_node(depth)?;
             let mut enc = fval::wire::Encoder::to_vec();
-            val.to_wire(&mut enc)?;
+            val.to_wire_with_ext_budgets(
+                &mut enc,
+                &fval::flat::NoExt,
+                fval::DEFAULT_MAX_DEPTH.saturating_sub(depth),
+                budget.remaining_items(),
+                budget.remaining_bytes(),
+            )?;
             let raw = enc.finish_vec();
+            budget.charge_bytes(raw.len())?;
+            put_varint(((f.tag as u64) << 3) | wt as u64, out);
             put_varint(raw.len() as u64, out);
             out.extend_from_slice(&raw);
         }

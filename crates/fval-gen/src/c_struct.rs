@@ -304,10 +304,10 @@ pub(crate) fn emit_rust_types_and_codecs(
         out.push_str("        }\n    }\n\n");
 
         out.push_str(
-            "    pub fn encode_fval(&self, out: &mut [u8]) -> Result<usize, fval::Error> {\n        let mut enc = fval::wire::Encoder::from_slice(out);\n        self.encode_into(&mut enc)?;\n        Ok(enc.len())\n    }\n\n",
+            "    pub fn encode_fval(&self, out: &mut [u8]) -> core::result::Result<usize, fval::Error> {\n        let mut enc = fval::wire::Encoder::from_slice(out);\n        self.encode_into(&mut enc)?;\n        Ok(enc.len())\n    }\n\n",
         );
         out.push_str(
-            "    pub fn encode_into<S: fval::wire::Sink>(&self, enc: &mut fval::wire::Encoder<S>) -> Result<(), fval::Error> {\n        enc.begin_tagged()?;\n",
+            "    pub fn encode_into<S: fval::wire::Sink>(&self, enc: &mut fval::wire::Encoder<S>) -> core::result::Result<(), fval::Error> {\n        enc.begin_tagged()?;\n",
         );
         for f in &ps.fields {
             let fname = safe_rust_ident(&f.name);
@@ -359,11 +359,11 @@ pub(crate) fn emit_rust_types_and_codecs(
         out.push_str("        enc.end()\n    }\n\n");
 
         out.push_str(
-            "    pub fn decode_fval(input: &[u8]) -> Result<Self, fval::Error> {\n        let mut dec = fval::wire::Decoder::new(input);\n        let out = Self::decode_from(&mut dec)?;\n        if dec.peek_byte() == Some(fval::wire::op::EOM) {\n            let _ = dec.next()?;\n        }\n        if !dec.is_finished() {\n            return Err(fval::Error::Invalid);\n        }\n        Ok(out)\n    }\n\n",
+            "    pub fn decode_fval(input: &[u8]) -> core::result::Result<Self, fval::Error> {\n        let mut dec = fval::wire::Decoder::new(input);\n        let out = Self::decode_from(&mut dec)?;\n        if dec.peek_byte() == Some(fval::wire::op::EOM) {\n            let _ = dec.next()?;\n        }\n        if !dec.is_finished() {\n            return Err(fval::Error::Invalid);\n        }\n        Ok(out)\n    }\n\n",
         );
         let has_required = ps.fields.iter().any(|f| f.required);
         out.push_str(
-            "    pub fn decode_from(dec: &mut fval::wire::Decoder<'_>) -> Result<Self, fval::Error> {\n        dec.begin_tagged_or_map()?;\n        let mut out = Self::init();\n",
+            "    pub fn decode_from(dec: &mut fval::wire::Decoder<'_>) -> core::result::Result<Self, fval::Error> {\n        dec.begin_tagged_or_map()?;\n        let mut out = Self::init();\n",
         );
         if has_required {
             let _ = writeln!(out, "        let mut seen = [false; {}];", ps.fields.len());
@@ -1123,74 +1123,147 @@ static inline int fval_c_get_bytes(fval_c_dec_t *d, const uint8_t **out_ptr, siz
     return 0;
 }
 
-static inline int fval_c_skip_value(fval_c_dec_t *d) {
-    int depth = 0;
+static inline int fval_c_skip_chunked(fval_c_dec_t *d, size_t *items) {
     for (;;) {
-        if (depth > 0) {
+        if (d->pos >= d->len) return -1;
+        if (d->buf[d->pos] == FVAL_C_OP_BREAK) {
+            d->pos++;
+            return 0;
+        }
+        if (++(*items) > 65536U) return -1;
+        const uint8_t *cp = NULL;
+        size_t clen = 0;
+        if (fval_c_get_bytes(d, &cp, &clen) != 0) return -1;
+    }
+}
+
+static inline int fval_c_skip_scalar_key(fval_c_dec_t *d, size_t *items) {
+    if (d->pos >= d->len) return -1;
+    uint8_t op = d->buf[d->pos++];
+    if (op <= 0x7FU || (op >= 0xD0U && op <= 0xDFU)
+        || op == FVAL_C_OP_FALSE || op == FVAL_C_OP_TRUE) {
+        return 0;
+    }
+    if (op >= 0x80U && op <= 0xCFU) {
+        size_t n = (size_t)(op - 0x80U);
+        if (n > d->len - d->pos) return -1;
+        d->pos += n;
+        return 0;
+    }
+    if (op >= 0xE0U && op <= 0xE3U) {
+        uint64_t v = 0;
+        return fval_c_read_ext_arg(d, (size_t)(op - 0xE0U), 128ULL, &v);
+    }
+    if (op >= 0xE4U && op <= 0xE7U) {
+        uint64_t mag = 0;
+        if (fval_c_read_ext_arg(d, (size_t)(op - 0xE4U), 16ULL, &mag) != 0) return -1;
+        return mag <= 0x7FFFFFFFFFFFFFFFULL ? 0 : -1;
+    }
+    if (op >= 0xE8U && op <= 0xEAU) {
+        uint64_t n = 0;
+        if (fval_c_read_ext_arg(d, (size_t)(op - 0xE8U), 80ULL, &n) != 0) return -1;
+        if (n > (uint64_t)(d->len - d->pos)) return -1;
+        d->pos += (size_t)n;
+        return 0;
+    }
+    if (op == 0xEBU) {
+        return fval_c_skip_chunked(d, items);
+    }
+    return -1;
+}
+
+static inline int fval_c_skip_value(fval_c_dec_t *d) {
+    struct { uint8_t kind; uint8_t expect_val; } stack[64];
+    size_t depth = 0;
+    size_t items = 0;
+    for (;;) {
+        if (depth > 0U) {
             if (d->pos >= d->len) return -1;
             uint8_t peek = d->buf[d->pos];
             if (peek == FVAL_C_OP_BREAK) {
+                if ((stack[depth - 1U].kind == FVAL_C_OP_MAP || stack[depth - 1U].kind == FVAL_C_OP_TAGGED)
+                    && stack[depth - 1U].expect_val) {
+                    return -1;
+                }
                 d->pos++;
                 depth--;
-                if (depth == 0) return 0;
+                if (depth == 0U) return 0;
                 continue;
             }
             if (peek == FVAL_C_OP_EOM) {
-                return 0;
+                return -1;
+            }
+        }
+        if (++items > 65536U) return -1;
+        if (depth > 0U) {
+            uint8_t k = stack[depth - 1U].kind;
+            if (k == FVAL_C_OP_TAGGED && !stack[depth - 1U].expect_val) {
+                uint64_t tag = 0;
+                if (fval_c_get_u64(d, &tag) != 0) return -1;
+                if (tag == 0ULL || tag > 0x1FFFFFFFULL) return -1;
+                stack[depth - 1U].expect_val = 1U;
+                continue;
+            }
+            if (k == FVAL_C_OP_MAP && !stack[depth - 1U].expect_val) {
+                if (fval_c_skip_scalar_key(d, &items) != 0) return -1;
+                stack[depth - 1U].expect_val = 1U;
+                continue;
+            }
+            if (k == FVAL_C_OP_SET) {
+                if (fval_c_skip_scalar_key(d, &items) != 0) return -1;
+                continue;
+            }
+            if (k == FVAL_C_OP_TAGGED || k == FVAL_C_OP_MAP) {
+                stack[depth - 1U].expect_val = 0U;
             }
         }
         if (d->pos >= d->len) return -1;
         uint8_t op = d->buf[d->pos++];
         if (op <= 0x7FU || (op >= 0xD0U && op <= 0xDFU)
             || op == FVAL_C_OP_NONE || op == FVAL_C_OP_FALSE || op == FVAL_C_OP_TRUE) {
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op >= 0x80U && op <= 0xCFU) {
             size_t n = (size_t)(op - 0x80U);
             if (n > d->len - d->pos) return -1;
             d->pos += n;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op >= 0xE0U && op <= 0xE3U) {
             uint64_t v = 0;
             if (fval_c_read_ext_arg(d, (size_t)(op - 0xE0U), 128ULL, &v) != 0) return -1;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op >= 0xE4U && op <= 0xE7U) {
             uint64_t mag = 0;
             if (fval_c_read_ext_arg(d, (size_t)(op - 0xE4U), 16ULL, &mag) != 0) return -1;
             if (mag > 0x7FFFFFFFFFFFFFFFULL) return -1;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op >= 0xE8U && op <= 0xEAU) {
             uint64_t n = 0;
             if (fval_c_read_ext_arg(d, (size_t)(op - 0xE8U), 80ULL, &n) != 0) return -1;
             if (n > (uint64_t)(d->len - d->pos)) return -1;
             d->pos += (size_t)n;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op == 0xEBU) {
-            for (;;) {
-                if (d->pos >= d->len) return -1;
-                if (d->buf[d->pos] == FVAL_C_OP_BREAK) { d->pos++; break; }
-                if (d->buf[d->pos] == FVAL_C_OP_EOM) break;
-                const uint8_t *cp = NULL;
-                size_t clen = 0;
-                if (fval_c_get_bytes(d, &cp, &clen) != 0) return -1;
-            }
-            if (depth == 0) return 0;
+            if (fval_c_skip_chunked(d, &items) != 0) return -1;
+            if (depth == 0U) return 0;
         } else if (op == FVAL_C_OP_VEC) {
             uint64_t stride = 0, count = 0;
             if (fval_c_get_u64(d, &stride) != 0 || fval_c_get_u64(d, &count) != 0) return -1;
-            if (stride == 0 || stride > 0xFFFFFFFFULL || count > 0xFFFFFFFFULL) return -1;
+            if (stride == 0ULL || stride > 0xFFFFFFFFULL || count > 0xFFFFFFFFULL) return -1;
             if (count > (uint64_t)(d->len - d->pos) / stride) return -1;
             d->pos += (size_t)(stride * count);
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op == FVAL_C_OP_F32) {
             if (4U > d->len - d->pos) return -1;
             d->pos += 4U;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op == FVAL_C_OP_F64) {
             if (8U > d->len - d->pos) return -1;
             d->pos += 8U;
-            if (depth == 0) return 0;
+            if (depth == 0U) return 0;
         } else if (op >= FVAL_C_OP_LIST && op <= FVAL_C_OP_TAGGED) {
-            if (depth >= 32) return -1;
+            if (depth >= 64U) return -1;
+            stack[depth].kind = op;
+            stack[depth].expect_val = 0U;
             depth++;
         } else {
             return -1;
@@ -1596,35 +1669,39 @@ fn c_scalar_type(f: &FieldDef, enums: &BTreeMap<&str, &PlannedEnum>) -> String {
 }
 
 fn c_type_name(ty: &TypeDef, prefix: &str) -> String {
-    if let Some(explicit) = ty
+    let raw = if let Some(explicit) = ty
         .options
         .get("c")
         .and_then(|c| c.get("c"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        return sanitize_ident(explicit.strip_suffix("_t").unwrap_or(explicit));
-    }
-    let base = to_snake(&ty.name);
-    let clean_prefix = prefix.trim();
-    if clean_prefix.is_empty() {
-        base
+        sanitize_ident(explicit.strip_suffix("_t").unwrap_or(explicit))
     } else {
-        sanitize_ident(&format!("{clean_prefix}{base}"))
-    }
+        let base = to_snake(&ty.name);
+        let clean_prefix = prefix.trim();
+        if clean_prefix.is_empty() {
+            base
+        } else {
+            sanitize_ident(&format!("{clean_prefix}{base}"))
+        }
+    };
+    safe_c_ident(&raw)
 }
 
 fn rust_type_name(ty: &TypeDef) -> String {
-    if let Some(explicit) = ty
+    let raw = if let Some(explicit) = ty
         .options
         .get("c")
         .and_then(|c| c.get("rust"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        return sanitize_ident(explicit);
-    }
-    to_pascal(&ty.name)
+        sanitize_ident(explicit)
+    } else {
+        to_pascal(&ty.name)
+    };
+    safe_rust_ident(&raw)
 }
 
 fn align_up(v: usize, align: usize) -> usize {
@@ -1640,11 +1717,11 @@ pub(crate) fn safe_rust_ident(raw: &str) -> String {
     match s.as_str() {
         "self" | "Self" | "super" | "crate" => format!("{s}_"),
         "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
-        | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match"
-        | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
-        | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become"
-        | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof"
-        | "unsized" | "virtual" | "yield" => {
+        | "extern" | "false" | "fn" | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop"
+        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct"
+        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract"
+        | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" | "try"
+        | "typeof" | "unsized" | "virtual" | "yield" => {
             format!("r#{s}")
         }
         _ => s,
@@ -1658,14 +1735,19 @@ pub(crate) fn safe_c_ident(raw: &str) -> String {
         | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline"
         | "int" | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
         | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
-        | "volatile" | "while" | "bool" | "true" | "false" | "alignas" | "alignof"
-        | "nullptr" | "class" | "namespace" | "template" | "typename" | "new" | "delete"
-        | "operator" | "this" | "public" | "private" | "protected" | "virtual" | "friend"
-        | "using" | "try" | "catch" | "throw" | "explicit" | "mutable" | "noexcept"
-        | "constexpr" | "decltype" | "export" | "concept" | "requires" | "co_await"
-        | "co_return" | "co_yield" | "and" | "or" | "not" | "xor" | "bitand" | "bitor"
-        | "compl" | "typeid" | "static_cast" | "dynamic_cast" | "const_cast"
-        | "reinterpret_cast" | "wchar_t" | "char8_t" | "char16_t" | "char32_t" => {
+        | "volatile" | "while" | "bool" | "true" | "false" | "NULL" | "asm" | "alignas"
+        | "alignof" | "nullptr" | "class" | "namespace" | "template" | "typename" | "new"
+        | "delete" | "operator" | "this" | "public" | "private" | "protected" | "virtual"
+        | "friend" | "using" | "try" | "catch" | "throw" | "explicit" | "mutable"
+        | "noexcept" | "constexpr" | "consteval" | "constinit" | "decltype" | "export"
+        | "concept" | "requires" | "static_assert" | "thread_local" | "co_await"
+        | "co_return" | "co_yield" | "and" | "and_eq" | "or" | "or_eq" | "not" | "not_eq"
+        | "xor" | "xor_eq" | "bitand" | "bitor" | "compl" | "typeid" | "static_cast"
+        | "dynamic_cast" | "const_cast" | "reinterpret_cast" | "wchar_t" | "char8_t"
+        | "char16_t" | "char32_t" | "_Alignas" | "_Alignof" | "_Atomic" | "_BitInt" | "_Bool"
+        | "_Complex" | "_Decimal128" | "_Decimal32" | "_Decimal64" | "_Generic"
+        | "_Imaginary" | "_Noreturn" | "_Static_assert" | "_Thread_local" | "typeof"
+        | "typeof_unqual" => {
             format!("{s}_")
         }
         _ => s,

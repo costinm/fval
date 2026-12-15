@@ -10,7 +10,10 @@ use core::{fmt, future::Future, pin::Pin};
 /// Execution priority for a hook chain (ascending order; lower values run first).
 pub type HookPriority = i32;
 
-/// Default disposition when a trigger chain finishes with boolean or neutral results.
+/// Default disposition contract when a trigger chain finishes with boolean or neutral results.
+///
+/// `frpc` defines this contract type only; the host or embedded hook runtime enforces the policy
+/// when evaluating hook chains.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -47,8 +50,11 @@ pub fn find_trigger<'a>(specs: &'a [TriggerSpec], name: &str) -> Option<&'a Trig
     specs.iter().find(|spec| spec.name == name)
 }
 
-/// Structural resource limits enforced on hook compilation and evaluation so untrusted
+/// Structural resource-limit contract for hook compilation and evaluation so untrusted
 /// policies cannot exhaust stack, memory, or execution budgets.
+///
+/// `frpc` provides this descriptor and [`Self::clamp_to`]; enforcement is performed by the
+/// concrete hook runner / compiler implementation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -90,7 +96,7 @@ impl Default for HookLimits {
 }
 
 impl HookLimits {
-    /// Tighter resource limits suited for embedded `xip-modules` and GPU policy targets.
+    /// Tighter resource limits suited for constrained embedded and GPU policy targets.
     pub const fn embedded() -> Self {
         Self {
             max_input_bytes: 4_096,

@@ -77,7 +77,7 @@ extern "C" {
 #define FVAL_ERR_BOUNDS     -5
 #define FVAL_ERR_DEPTH      -6
 #define FVAL_ERR_UNSUPP     -7
-#define FVAL_ERR_BUF_FULL   -8 /* matches XIP_ERR_SIZE */
+#define FVAL_ERR_BUF_FULL   -8 /* buffer full / size limit */
 
 /* ---- encoder: writes into caller buffer; overflow is sticky and reported by fval_done ---- */
 typedef struct {
@@ -612,7 +612,8 @@ static inline int fval_skip_ex(fval_r *r, int allow_eom)
 static inline int fval_skip(fval_r *r) { return fval_skip_ex(r, 1); }
 static inline int fval_validate_value(fval_r *r) { return fval_skip_ex(r, 0); }
 
-/* Look up 1-based field `tag` (1..=FVAL_MAX_TAG) in a TAGGED or dense LIST container.
+/* Look up 1-based field `tag` (1..=FVAL_MAX_TAG) in a TAGGED, MAP, or dense LIST container
+ * using last-value-wins semantics on duplicate entries.
  * Returns 0 if found (out positioned at value), 1 if absent/NONE, < 0 on error. */
 static inline int fval_get(const uint8_t *data, size_t len, uint32_t tag, fval_r *out)
 {
@@ -623,9 +624,11 @@ static inline int fval_get(const uint8_t *data, size_t len, uint32_t tag, fval_r
     int rc = fval_next(&r, &head);
     if (rc != FVAL_OK) return rc;
     if (head.type == FVAL_TAGGED) {
+        int has_match = 0;
+        fval_r last_r = r;
         for (;;) {
             if (r.len == 0) return FVAL_ERR_NEED_MORE;
-            if (r.p[0] == FVAL_OP_BREAK || r.p[0] == FVAL_OP_EOM) return 1;
+            if (r.p[0] == FVAL_OP_BREAK || r.p[0] == FVAL_OP_EOM) break;
             fval_item k;
             rc = fval_next(&r, &k);
             if (rc != FVAL_OK) return rc;
@@ -633,25 +636,25 @@ static inline int fval_get(const uint8_t *data, size_t len, uint32_t tag, fval_r
                 return FVAL_ERR_TAG_ORDER;
             }
             if ((uint32_t)k.arg == tag) {
-                if (r.len > 0 && r.p[0] == FVAL_OP_NONE) return 1;
-                *out = r;
-                return 0;
+                has_match = 1;
+                last_r = r;
             }
             rc = fval_skip(&r);
             if (rc != FVAL_OK) return rc;
         }
+        if (!has_match || (last_r.len > 0 && last_r.p[0] == FVAL_OP_NONE)) return 1;
+        *out = last_r;
+        return 0;
     }
     if (head.type == FVAL_MAP) {
+        int has_match = 0;
+        fval_r last_r = r;
         for (;;) {
             if (r.len == 0) return FVAL_ERR_NEED_MORE;
-            if (r.p[0] == FVAL_OP_BREAK || r.p[0] == FVAL_OP_EOM) return 1;
+            if (r.p[0] == FVAL_OP_BREAK || r.p[0] == FVAL_OP_EOM) break;
             fval_item k;
             rc = fval_next(&r, &k);
             if (rc != FVAL_OK) return rc;
-            if (k.type == FVAL_UINT && k.arg == (uint64_t)tag) {
-                *out = r;
-                return 0;
-            }
             if (k.type == FVAL_CHUNKED) {
                 const uint8_t *cp; size_t cl; int crc;
                 while ((crc = fval_next_chunk(&r, &cp, &cl)) > 0) {}
@@ -659,9 +662,16 @@ static inline int fval_get(const uint8_t *data, size_t len, uint32_t tag, fval_r
             } else if (k.type != FVAL_UINT && k.type != FVAL_NEG && k.type != FVAL_BYTES && k.type != FVAL_BOOL) {
                 return FVAL_ERR_INVALID;
             }
+            if (k.type == FVAL_UINT && k.arg == (uint64_t)tag) {
+                has_match = 1;
+                last_r = r;
+            }
             rc = fval_skip(&r);
             if (rc != FVAL_OK) return rc;
         }
+        if (!has_match || (last_r.len > 0 && last_r.p[0] == FVAL_OP_NONE)) return 1;
+        *out = last_r;
+        return 0;
     }
     if (head.type == FVAL_LIST) {
         uint32_t idx = 1;

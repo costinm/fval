@@ -795,3 +795,236 @@ fn main() {{\n\
     let r_run = Command::new(&rs_bin).output().unwrap();
     assert!(r_run.status.success(), "Rust codec harness failed");
 }
+
+#[test]
+fn c_skipper_strictness_and_keyword_collision_regression() {
+    let rust_schema = SchemaDoc::from_json_value(&serde_json::json!({
+        "format": fval_schema::SCHEMA_FORMAT,
+        "package": "demo.kw.rs",
+        "methods": [],
+        "types": [{
+            "name": "Result",
+            "kind": "record",
+            "options": {"c": {"struct": true}},
+            "fields": [
+                {"tag": 1, "name": "gen", "type": "u32"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let rust_code = generate_c_rust(&rust_schema, true).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let deps_dir = exe.parent().unwrap().to_path_buf();
+    let profile_parent = deps_dir.parent().and_then(|p| p.parent());
+    let triple = profile_parent
+        .filter(|p| !p.join("CACHEDIR.TAG").exists())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| n.matches('-').count() >= 2)
+        .map(str::to_owned);
+    let mut rlibs: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("rlib")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "libfval.rlib" || n.starts_with("libfval-"))
+        })
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    rlibs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let fval_rlib = rlibs.pop().expect("libfval rlib").1;
+
+    std::fs::create_dir_all("/tmp/opencode").unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("c_kw_")
+        .tempdir_in("/tmp/opencode")
+        .unwrap();
+
+    let rs_path = temp.path().join("kw_rs.rs");
+    let rs_bin = temp.path().join("kw_rs_bin");
+    let rs_driver = format!(
+        "{rust_code}\n\
+fn main() {{\n\
+    let msg = Result {{ r#gen: 42 }};\n\
+    let mut buf = [0u8; 32];\n\
+    let n = msg.encode_fval(&mut buf).unwrap();\n\
+    let dec = Result::decode_fval(&buf[..n]).unwrap();\n\
+    assert_eq!(dec.r#gen, 42);\n\
+}}\n"
+    );
+    std::fs::write(&rs_path, rs_driver).unwrap();
+    let mut rc = Command::new("rustc");
+    rc.args(["--edition", "2024", "--crate-type", "bin"]);
+    if let Some(t) = &triple {
+        rc.args(["--target", t]);
+    }
+    let rc_out = rc
+        .args([
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("fval={}", fval_rlib.display()),
+        ])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&rs_bin)
+        .output()
+        .unwrap();
+    assert!(
+        rc_out.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&rc_out.stderr)
+    );
+    assert!(Command::new(&rs_bin).output().unwrap().status.success());
+
+    let c_schema = SchemaDoc::from_json_value(&serde_json::json!({
+        "format": fval_schema::SCHEMA_FORMAT,
+        "package": "demo.kw.c",
+        "methods": [],
+        "types": [{
+            "name": "Class",
+            "kind": "record",
+            "options": {"c": {"struct": true}},
+            "fields": [
+                {"tag": 1, "name": "NULL", "type": "u32"},
+                {"tag": 2, "name": "consteval", "type": "u32"},
+                {"tag": 3, "name": "static_assert", "type": "u32"},
+                {"tag": 4, "name": "and_eq", "type": "u32"},
+                {"tag": 5, "name": "thread_local", "type": "u32"},
+                {"tag": 6, "name": "asm", "type": "u32"},
+                {"tag": 7, "name": "_Atomic", "type": "u32"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let c_header = generate_c_header(&c_schema, true, Some("KW_TEST_H")).unwrap();
+    let h_path = temp.path().join("kw.h");
+    let c_path = temp.path().join("kw_harness.c");
+    std::fs::write(&h_path, &c_header).unwrap();
+
+    let c_src = format!(
+        r#"
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "{h_file}"
+
+int main(void) {{
+    class__t s;
+    class__init(&s);
+    s.NULL_ = 1;
+    s.consteval_ = 2;
+    s.static_assert_ = 3;
+    s.and_eq_ = 4;
+    s.thread_local_ = 5;
+    s.asm_ = 6;
+    s._Atomic_ = 7;
+
+    uint8_t wire[128];
+    size_t wire_len = 0;
+    assert(class__encode_fval(&s, wire, sizeof(wire), &wire_len) == 0);
+    class__t rt;
+    assert(class__decode_fval(&rt, wire, wire_len) == 0);
+    assert(rt.NULL_ == 1 && rt.consteval_ == 2 && rt.static_assert_ == 3);
+    assert(rt.and_eq_ == 4 && rt.thread_local_ == 5 && rt.asm_ == 6 && rt._Atomic_ == 7);
+
+    /* Reject unknown TAGGED (tag 99) containing tag 0 */
+    const uint8_t bad_tag0[] = {{ 0xF4, 0x63, 0xF4, 0x00, 0x01, 0xFF, 0xFF }};
+    assert(class__decode_fval(&rt, bad_tag0, sizeof(bad_tag0)) != 0);
+
+    /* Reject unknown TAGGED containing tag 2^29 */
+    const uint8_t bad_tag_max[] = {{ 0xF4, 0x63, 0xF4, 0xE2, 0x00, 0x00, 0x00, 0x20, 0x01, 0xFF, 0xFF }};
+    assert(class__decode_fval(&rt, bad_tag_max, sizeof(bad_tag_max)) != 0);
+
+    /* Reject unknown MAP containing F32 key */
+    const uint8_t bad_map_f32[] = {{ 0xF4, 0x63, 0xF3, 0xF7, 0x00, 0x00, 0x80, 0x3F, 0x01, 0xFF, 0xFF }};
+    assert(class__decode_fval(&rt, bad_map_f32, sizeof(bad_map_f32)) != 0);
+
+    /* Reject unknown MAP with odd entry count */
+    const uint8_t bad_map_odd[] = {{ 0xF4, 0x63, 0xF3, 0x01, 0xFF, 0xFF }};
+    assert(class__decode_fval(&rt, bad_map_odd, sizeof(bad_map_odd)) != 0);
+
+    /* Reject unknown SET containing F64 element */
+    const uint8_t bad_set_f64[] = {{ 0xF4, 0x63, 0xF2, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF }};
+    assert(class__decode_fval(&rt, bad_set_f64, sizeof(bad_set_f64)) != 0);
+
+    /* Reject embedded EOM inside unknown LIST, TAGGED, and chunked bytes */
+    const uint8_t bad_list_eom[] = {{ 0xF4, 0x63, 0xF1, 0x01, 0xFE, 0xFF }};
+    assert(class__decode_fval(&rt, bad_list_eom, sizeof(bad_list_eom)) != 0);
+    const uint8_t bad_tagged_eom[] = {{ 0xF4, 0x63, 0xF4, 0x01, 0x02, 0xFE, 0xFF }};
+    assert(class__decode_fval(&rt, bad_tagged_eom, sizeof(bad_tagged_eom)) != 0);
+    const uint8_t bad_chunk_eom[] = {{ 0xF4, 0x63, 0xEB, 0x81, 0x61, 0xFE, 0xFF }};
+    assert(class__decode_fval(&rt, bad_chunk_eom, sizeof(bad_chunk_eom)) != 0);
+
+    /* Accept valid unknown nested TAGGED + MAP + SET + LIST + chunked bytes */
+    const uint8_t good_unknown[] = {{
+        0xF4,
+        0x01, 0x2A,
+        0x63, 0xF4,
+            0x01, 0xF3, 0x81, 0x6B, 0xEB, 0x81, 0x76, 0xFF, 0xFF,
+            0x02, 0xF2, 0x01, 0x81, 0x73, 0xFA, 0xFF,
+            0x03, 0xF1, 0xF0, 0xF7, 0x00, 0x00, 0x80, 0x3F, 0xFF,
+        0xFF,
+        0xFF
+    }};
+    assert(class__decode_fval(&rt, good_unknown, sizeof(good_unknown)) == 0);
+    assert(rt.NULL_ == 42);
+    return 0;
+}}
+"#,
+        h_file = h_path.display(),
+    );
+    std::fs::write(&c_path, c_src).unwrap();
+
+    let cc = ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|b| Command::new(b).arg("--version").output().is_ok())
+        .expect("C11 compiler required");
+    let c_bin = temp.path().join("kw_c11");
+    let cc_out = Command::new(cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&c_bin)
+        .output()
+        .unwrap();
+    assert!(
+        cc_out.status.success(),
+        "C11 compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let c_out = Command::new(&c_bin).output().unwrap();
+    assert!(
+        c_out.status.success(),
+        "C11 harness failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let cpp = ["g++", "c++", "clang++"]
+        .into_iter()
+        .find(|b| Command::new(b).arg("--version").output().is_ok())
+        .expect("C++20 compiler required");
+    let cpp_bin = temp.path().join("kw_cpp20");
+    let cpp_out = Command::new(cpp)
+        .args(["-x", "c++", "-std=c++20", "-Wall", "-Wextra", "-Werror"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&cpp_bin)
+        .output()
+        .unwrap();
+    assert!(
+        cpp_out.status.success(),
+        "C++20 compile failed:\n{}",
+        String::from_utf8_lossy(&cpp_out.stderr)
+    );
+    let cpp_run = Command::new(&cpp_bin).output().unwrap();
+    assert!(
+        cpp_run.status.success(),
+        "C++20 harness failed: {}",
+        String::from_utf8_lossy(&cpp_run.stderr)
+    );
+}

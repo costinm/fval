@@ -745,12 +745,12 @@ impl<'a> Parser<'a> {
         Err(self.err("unsupported syntax or expected expression"))
     }
 }
-/// Translate CEL text into the evaluator's definite-length CBOR AST using no custom call table.
+/// Translate CEL text into the evaluator's definite-length `fval` AST using no custom call table.
 pub fn translate(src: &str, schema: &Schema) -> Result<Vec<u8>, String> {
     translate_with_calls(src, schema, &CallTable::default())
 }
 
-/// Translate CEL text into the evaluator's definite-length CBOR AST, resolving named
+/// Translate CEL text into the evaluator's definite-length `fval` AST, resolving named
 /// active calls against `calls`.
 /// Input is bounded by MAX_INPUT_BYTES, parser recursion by 128 entries,
 /// and the generated AST by 128 levels. Invalid or excessive input returns an error.
@@ -770,7 +770,7 @@ pub fn translate_with_calls(src: &str, schema: &Schema, calls: &CallTable) -> Re
     if p.pos != src.len() {
         return Err(p.err("unsupported syntax or trailing input"));
     }
-    // CBOR needs at most a small constant overhead per source byte.
+    // `fval` wire AST needs at most a small constant overhead per source byte.
     let capacity = src
         .len()
         .checked_mul(32)

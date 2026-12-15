@@ -11,7 +11,7 @@ use fval::schema::{FieldDef, FieldFlags, FieldType, Schema, TypeKind};
 use minicbor::data::{Tag, Type};
 use minicbor::{Decoder, Encoder};
 
-use crate::{ConvertError, Result, get_type, packed_stride};
+use crate::{ConvertError, FlatBudgetCell, Result, get_type, packed_stride};
 
 fn map_cbor_err(e: impl std::fmt::Display) -> ConvertError {
     ConvertError::Cbor(e.to_string())
@@ -30,9 +30,10 @@ pub fn from_cbor(cbor: &[u8]) -> Result<Vec<u8>> {
 
 /// Convert a Part 2 `Val` into RFC 8949 CBOR bytes (untyped).
 pub fn to_cbor(val: Val<'_>) -> Result<Vec<u8>> {
+    let budget = FlatBudgetCell::for_val(val);
     let mut out = Vec::new();
     let mut enc = Encoder::new(&mut out);
-    write_untyped_cbor(val, &mut enc, 0)?;
+    write_untyped_cbor(val, &mut enc, 0, &budget)?;
     Ok(out)
 }
 
@@ -51,9 +52,10 @@ pub fn from_cbor_with_schema(schema: &Schema, type_idx: u32, cbor: &[u8]) -> Res
 pub fn to_cbor_with_schema(schema: &Schema, type_idx: u32, flat_bytes: &[u8]) -> Result<Vec<u8>> {
     let flat = Flat::from_bytes(flat_bytes)?;
     flat.validate_all()?;
+    let budget = FlatBudgetCell::for_val(flat.root());
     let mut out = Vec::new();
     let mut enc = Encoder::new(&mut out);
-    write_schema_cbor_msg(schema, type_idx, flat.root(), &mut enc, 0)?;
+    write_schema_cbor_msg(schema, type_idx, flat.root(), &mut enc, 0, &budget)?;
     Ok(out)
 }
 
@@ -472,10 +474,13 @@ fn read_schema_scalar(
     }
 }
 
-fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usize) -> Result<()> {
-    if depth >= fval::DEFAULT_MAX_DEPTH {
-        return Err(ConvertError::Fval(fval::Error::DepthLimit));
-    }
+fn write_untyped_cbor(
+    val: Val<'_>,
+    enc: &mut Encoder<&mut Vec<u8>>,
+    depth: usize,
+    budget: &FlatBudgetCell,
+) -> Result<()> {
+    budget.charge_node(depth)?;
     match val.kind()? {
         Kind::Uint => {
             enc.u64(val.as_u64()?).map_err(map_cbor_err)?;
@@ -493,7 +498,9 @@ fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usiz
             enc.f64(val.as_f64()?).map_err(map_cbor_err)?;
         }
         Kind::Bytes => {
-            enc.bytes(val.as_bytes()?).map_err(map_cbor_err)?;
+            let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            enc.bytes(b).map_err(map_cbor_err)?;
         }
         Kind::None => {
             enc.null().map_err(map_cbor_err)?;
@@ -502,7 +509,7 @@ fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usiz
             let n = val.len()?;
             enc.array(n as u64).map_err(map_cbor_err)?;
             for i in 0..n {
-                write_untyped_cbor(val.at(i)?, enc, depth + 1)?;
+                write_untyped_cbor(val.at(i)?, enc, depth + 1, budget)?;
             }
         }
         Kind::Set => {
@@ -510,7 +517,7 @@ fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usiz
             enc.tag(Tag::new(258)).map_err(map_cbor_err)?;
             enc.array(n as u64).map_err(map_cbor_err)?;
             for i in 0..n {
-                write_untyped_cbor(val.at(i)?, enc, depth + 1)?;
+                write_untyped_cbor(val.at(i)?, enc, depth + 1, budget)?;
             }
         }
         Kind::Map | Kind::Tagged => {
@@ -518,12 +525,13 @@ fn write_untyped_cbor(val: Val<'_>, enc: &mut Encoder<&mut Vec<u8>>, depth: usiz
             enc.map(n as u64).map_err(map_cbor_err)?;
             for i in 0..n {
                 let (k, v) = val.pair_at(i)?;
-                write_untyped_cbor(k, enc, depth + 1)?;
-                write_untyped_cbor(v, enc, depth + 1)?;
+                write_untyped_cbor(k, enc, depth + 1, budget)?;
+                write_untyped_cbor(v, enc, depth + 1, budget)?;
             }
         }
         Kind::Vec => {
             let (_stride, _count, raw) = val.as_vec()?;
+            budget.charge_bytes(raw.len())?;
             enc.bytes(raw).map_err(map_cbor_err)?;
         }
         Kind::ExtRef => return Err(ConvertError::Fval(fval::Error::Unsupported)),
@@ -537,10 +545,9 @@ fn write_schema_cbor_msg(
     val: Val<'_>,
     enc: &mut Encoder<&mut Vec<u8>>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
-    if depth >= fval::DEFAULT_MAX_DEPTH {
-        return Err(ConvertError::Fval(fval::Error::DepthLimit));
-    }
+    budget.charge_node(depth)?;
     let td = get_type(schema, type_idx)?;
     if td.kind == TypeKind::Enum {
         enc.i64(val.as_i64()?).map_err(map_cbor_err)?;
@@ -555,7 +562,7 @@ fn write_schema_cbor_msg(
     enc.map(present.len() as u64).map_err(map_cbor_err)?;
     for (f, fv) in present {
         enc.u32(f.tag).map_err(map_cbor_err)?;
-        write_schema_cbor_field(schema, f, fv, enc, depth + 1)?;
+        write_schema_cbor_field(schema, f, fv, enc, depth + 1, budget)?;
     }
     Ok(())
 }
@@ -566,11 +573,16 @@ fn write_schema_cbor_field(
     val: Val<'_>,
     enc: &mut Encoder<&mut Vec<u8>>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
+    if depth >= fval::DEFAULT_MAX_DEPTH {
+        return Err(ConvertError::Fval(fval::Error::DepthLimit));
+    }
     if let Some(tag) = f.meta.as_ref().and_then(|m| m.cbor_tag) {
         enc.tag(Tag::new(tag as u64)).map_err(map_cbor_err)?;
     }
     if f.flags.has(FieldFlags::MAP) {
+        budget.charge_node(depth)?;
         let key_ft = f
             .flags
             .map_key_ftype()?
@@ -592,34 +604,38 @@ fn write_schema_cbor_field(
         enc.map(n as u64).map_err(map_cbor_err)?;
         for i in 0..n {
             let (k, v) = val.pair_at(i)?;
-            write_schema_cbor_scalar(schema, &kf, k, enc, depth + 1)?;
-            write_schema_cbor_scalar(schema, f, v, enc, depth + 1)?;
+            write_schema_cbor_scalar(schema, &kf, k, enc, depth + 1, budget)?;
+            write_schema_cbor_scalar(schema, f, v, enc, depth + 1, budget)?;
         }
         return Ok(());
     }
     if f.flags.has(FieldFlags::PACKED) && val.kind()? == Kind::Vec {
+        budget.charge_node(depth)?;
         let (_stride, _count, raw) = val.as_vec()?;
+        budget.charge_bytes(raw.len())?;
         enc.bytes(raw).map_err(map_cbor_err)?;
         return Ok(());
     }
     if f.flags.has(FieldFlags::SET) {
+        budget.charge_node(depth)?;
         let n = val.len()?;
         enc.tag(Tag::new(258)).map_err(map_cbor_err)?;
         enc.array(n as u64).map_err(map_cbor_err)?;
         for i in 0..n {
-            write_schema_cbor_scalar(schema, f, val.at(i)?, enc, depth + 1)?;
+            write_schema_cbor_scalar(schema, f, val.at(i)?, enc, depth + 1, budget)?;
         }
         return Ok(());
     }
     if f.flags.has(FieldFlags::REPEATED) || f.flags.has(FieldFlags::PACKED) {
+        budget.charge_node(depth)?;
         let n = val.len()?;
         enc.array(n as u64).map_err(map_cbor_err)?;
         for i in 0..n {
-            write_schema_cbor_scalar(schema, f, val.at(i)?, enc, depth + 1)?;
+            write_schema_cbor_scalar(schema, f, val.at(i)?, enc, depth + 1, budget)?;
         }
         return Ok(());
     }
-    write_schema_cbor_scalar(schema, f, val, enc, depth)
+    write_schema_cbor_scalar(schema, f, val, enc, depth, budget)
 }
 
 fn write_schema_cbor_scalar(
@@ -628,9 +644,11 @@ fn write_schema_cbor_scalar(
     val: Val<'_>,
     enc: &mut Encoder<&mut Vec<u8>>,
     depth: usize,
+    budget: &FlatBudgetCell,
 ) -> Result<()> {
     match f.ftype {
         FieldType::Bool => {
+            budget.charge_node(depth)?;
             let b = match val.kind()? {
                 Kind::Bool => val.as_bool()?,
                 _ => val.as_u64()? != 0,
@@ -642,31 +660,41 @@ fn write_schema_cbor_scalar(
         | FieldType::Sfixed32
         | FieldType::Sfixed64
         | FieldType::Enum => {
+            budget.charge_node(depth)?;
             enc.i64(val.as_i64()?).map_err(map_cbor_err)?;
         }
         FieldType::Uint | FieldType::Fixed32 | FieldType::Fixed64 => {
+            budget.charge_node(depth)?;
             enc.u64(val.as_u64()?).map_err(map_cbor_err)?;
         }
         FieldType::F32 => {
+            budget.charge_node(depth)?;
             enc.f32(val.as_f32()?).map_err(map_cbor_err)?;
         }
         FieldType::F64 => {
+            budget.charge_node(depth)?;
             enc.f64(val.as_f64()?).map_err(map_cbor_err)?;
         }
         FieldType::String => {
-            let s = std::str::from_utf8(val.as_bytes()?).map_err(|_| ConvertError::Utf8)?;
+            budget.charge_node(depth)?;
+            let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            let s = std::str::from_utf8(b).map_err(|_| ConvertError::Utf8)?;
             enc.str(s).map_err(map_cbor_err)?;
         }
         FieldType::Bytes => {
-            enc.bytes(val.as_bytes()?).map_err(map_cbor_err)?;
+            budget.charge_node(depth)?;
+            let b = val.as_bytes()?;
+            budget.charge_bytes(b.len())?;
+            enc.bytes(b).map_err(map_cbor_err)?;
         }
         FieldType::Tagged => {
             let target = f
                 .target
                 .ok_or_else(|| ConvertError::Schema(format!("field {} missing target", f.name)))?;
-            write_schema_cbor_msg(schema, target, val, enc, depth)?;
+            write_schema_cbor_msg(schema, target, val, enc, depth, budget)?;
         }
-        FieldType::Any => write_untyped_cbor(val, enc, depth)?,
+        FieldType::Any => write_untyped_cbor(val, enc, depth, budget)?,
     }
     Ok(())
 }

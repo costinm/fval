@@ -43,7 +43,7 @@ pub enum Code {
     Depth,
     /// Expression node budget exhausted.
     Nodes,
-    /// Invalid CBOR or expression structure.
+    /// Invalid `fval` wire or expression structure.
     Malformed,
     /// Operand types do not support the requested operation.
     Type,
@@ -83,7 +83,7 @@ pub struct NodeInfo {
     pub max_depth: u32,
 }
 
-/// Invokes a component, returning a CBOR value borrowed from `out`.
+/// Invokes a component, returning an `fval` wire value borrowed from `out`.
 pub trait Invoke {
     /// Invoke a component with encoded parameters, returning its result borrowed from out.
     fn invoke<'a>(
@@ -110,9 +110,9 @@ use fval::compat::{Item, Writer};
 
 /// Maximum encoded size of each AST, variables value, or invocation result.
 pub const MAX_INPUT_BYTES: usize = 16_384;
-/// Maximum nesting depth of CBOR values (the root is at depth zero).
+/// Maximum nesting depth of `fval` wire values (the root is at depth zero).
 pub const MAX_VALUE_DEPTH: u32 = 32;
-/// Maximum entries in any CBOR map.
+/// Maximum entries in any `fval` map.
 pub const MAX_MAP_ENTRIES: usize = 128;
 
 impl Code {
@@ -151,7 +151,7 @@ impl Code {
 
 fn string(v: Val<'_>) -> Result<&[u8], Code> {
     match v {
-        Val::Text(s) | Val::Bytes(s) => Ok(s),
+        Val::Bytes(s) => Ok(s),
         _ => Err(Code::Type),
     }
 }
@@ -200,7 +200,7 @@ fn select_value<'a>(
 ) -> Result<Val<'a>, Code> {
     match (operand, field) {
         (Val::Map(m), Item::Uint(n)) => lookup_tag(m, n, work),
-        (Val::Map(m), Item::Bytes(s)) => lookup(m, Val::Text(s), work),
+        (Val::Map(m), Item::Bytes(s)) => lookup(m, Val::Bytes(s), work),
         (Val::List(m), Item::Uint(n)) => lookup(
             m,
             Val::Int(i32::try_from(n).map_err(|_| Code::NotFound)?),
@@ -229,13 +229,6 @@ pub(crate) fn apply<'a>(
         }
         19 => {
             let n = match a {
-                Val::Text(s) => {
-                    charge_work(work, 1 + (s.len() / 64) as u32)?;
-                    core::str::from_utf8(s)
-                        .map_err(|_| Code::Malformed)?
-                        .chars()
-                        .count()
-                }
                 Val::Bytes(s) => s.len(),
                 Val::List(s) => list_len(s)?,
                 Val::Map(s) => map_len(s, work)?,
@@ -254,7 +247,7 @@ pub(crate) fn apply<'a>(
         7..=10 => {
             let ord = match (a, b) {
                 (Val::Int(x), Val::Int(y)) => x.cmp(&y),
-                (Val::Text(x), Val::Text(y)) | (Val::Bytes(x), Val::Bytes(y)) => {
+                (Val::Bytes(x), Val::Bytes(y)) => {
                     charge_work(work, 1 + (x.len().min(y.len()) / 64) as u32)?;
                     x.cmp(y)
                 }
@@ -269,7 +262,7 @@ pub(crate) fn apply<'a>(
         }
         11 => {
             let found = match b {
-                Val::Text(s) | Val::Bytes(s) => contains(s, string(a)?, work)?,
+                Val::Bytes(s) => contains(s, string(a)?, work)?,
                 Val::List(c) => list_contains(c, a, work)?,
                 Val::Map(s) => match lookup(s, a, work) {
                     Ok(_) => true,
@@ -282,17 +275,13 @@ pub(crate) fn apply<'a>(
         }
         12 => match (a, b) {
             (Val::Int(x), Val::Int(y)) => Ok(Val::Int(x.checked_add(y).ok_or(Code::Arith)?)),
-            (Val::Text(x), Val::Text(y)) | (Val::Bytes(x), Val::Bytes(y)) => {
+            (Val::Bytes(x), Val::Bytes(y)) => {
                 charge_work(work, 1 + ((x.len().saturating_add(y.len())) / 64) as u32)?;
                 let n = x.len().checked_add(y.len()).ok_or(Code::Size)?;
                 let buf = arena.alloc(n).ok_or(Code::Size)?;
                 buf[..x.len()].copy_from_slice(x);
                 buf[x.len()..].copy_from_slice(y);
-                if matches!(a, Val::Text(_)) {
-                    Ok(Val::Text(buf))
-                } else {
-                    Ok(Val::Bytes(buf))
-                }
+                Ok(Val::Bytes(buf))
             }
             _ => Err(Code::Type),
         },
@@ -1574,7 +1563,7 @@ mod tests {
             assert_eq!(bin(id, lit(1), lit(2)), Ok(truth(x)));
         }
         assert_eq!(bin(7, txt("a"), txt("b")), Ok(truth(true)));
-        assert_eq!(bin(7, txt("a"), bytes(b"b")), Err(Code::Type));
+        assert_eq!(bin(7, txt("a"), bytes(b"b")), Ok(truth(true)));
     }
     #[test]
     fn strings() {
@@ -1590,7 +1579,7 @@ mod tests {
                 w.bytes(b"ab");
             }))
         );
-        assert_eq!(bin(12, txt("a"), bytes(b"b")), Err(Code::Type));
+        assert_eq!(bin(12, txt("a"), bytes(b"b")), Ok(vec![0x82, b'a', b'b']));
         assert_eq!(ev(&call(19, &[txt("abc")])), Ok(integer(3)));
     }
     #[test]

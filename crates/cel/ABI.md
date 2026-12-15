@@ -10,7 +10,7 @@ Payloads and envelope values use canonical **`fval` Part 1 (`fval2`) framed valu
 
 An RPC envelope uses integer keys `{1: component, 2: method, 3: token,
 5: parameters}`. A response echoes component, method and token and contains
-exactly one of key 6 (result, a CBOR value) or key 7 (integer error). Tokens
+exactly one of key 6 (result, an `fval` wire value) or key 7 (integer error). Tokens
 must fit a positive signed i64. For calls made by CEL, program tokens reserve
 bit 62; legacy tokens occupy the namespace below it. Invalid, mismatched,
 duplicate or expired responses do not consume a live continuation. Do not
@@ -41,9 +41,9 @@ experimental compiler interoperability.
 ## 1. Evaluate
 
 Request parameters are `{1: expression, 2: variables, 3: limits}`. Fields 1
-and 2 are required; variables is a CBOR map keyed by the host schema's unsigned
+and 2 are required; variables is an `fval` map (`TAGGED` or `MAP`) keyed by the host schema's unsigned
 tags. Field 3 is optional `{1: maxDepth, 2: maxNodes}`. The response result is
-the evaluated CBOR value. External calls are sent asynchronously and evaluate
+the evaluated `fval` wire value. External calls are sent asynchronously and evaluate
 to null immediately; their eventual responses arrive separately via method 3.
 This legacy behavior does not wait for a remote result.
 
@@ -70,8 +70,8 @@ unselected branches. Structural decoding is not full semantic validation.
 
 ## 5. Start program
 
-The request data itself is the compiled CBOR program item, not a wrapper map
-or CBOR byte string. A null result means the program was admitted, **not** that
+The request data itself is the compiled `fval` wire program item, not a wrapper map
+or byte string. A null result means the program was admitted, **not** that
 it completed. Only one program can be active. Lists execute cooperatively;
 unlike method 1, program calls wait for correlated responses or timeouts.
 Admission checks every expression, including unselected branches, for supported

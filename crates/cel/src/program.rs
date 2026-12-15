@@ -25,7 +25,7 @@ pub struct Program {
 pub struct RuleList {
     /// Nonempty name, unique within the program.
     pub name: String,
-    /// CBOR map with unsigned integer keys (last-wins on duplicate tags).
+    /// `fval` map with unsigned integer keys (last-wins on duplicate tags).
     pub context: Vec<u8>,
     /// Rules executed in order until completion or failure.
     pub rules: Vec<Rule>,

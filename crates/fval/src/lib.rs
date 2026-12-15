@@ -16,6 +16,7 @@ pub mod error;
 pub mod flat;
 pub mod path;
 pub mod schema;
+pub mod sharded;
 pub mod wire;
 pub mod wire_index;
 
